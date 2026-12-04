@@ -10,6 +10,7 @@ const line = '春风轻轻敲窗';
 const pcm = Buffer.alloc(48000, 12); // One second of mono 24 kHz PCM16.
 const delta = (data) => ({ type: 'response.output_audio.delta', delta: data.toString('base64') });
 const done = (status = 'completed') => ({ type: 'response.done', response: { status } });
+const failed = (code) => ({ type: 'response.done', response: { status: 'failed', status_details: { error: { code } } } });
 
 function socketFixture(onRequest) {
   return class extends EventEmitter {
@@ -54,17 +55,19 @@ test('voice tool route sends one WAV, verifies its record, and rechecks permissi
   const readbacks = [];
   let changeDuringGeneration;
   let shouldFail = false;
+  let billingDenial;
   let lookups = 0;
   const Socket = socketFixture((request, ws) => {
     assert.equal(request.type, 'response.create');
     assert.equal(request.response.input[0].content[0].text, line);
     assert.deepEqual(request.response.output_modalities, ['audio']);
     assert.deepEqual(request.response.audio.output.format, { type: 'audio/pcm', rate: 24000 });
+    if (billingDenial) { ws.event(billingDenial); return; }
     generated.push(request.response.instructions);
     ws.event(delta(pcm.subarray(0, 18000)));
     ws.event(delta(pcm.subarray(18000)));
     changeDuringGeneration?.();
-    ws.event(done(shouldFail ? 'failed' : 'completed'));
+    ws.event(shouldFail ? failed('credit_balance_exhausted') : done());
   });
   const h = await bridgeHarness({
     config: { dsh: { model: 'gpt-fixture' }, socialV2: { tools: { sendVoice: true }, voice: { enabled: true, maxPerMinute: 10, maxPerHour: 10 } } },
@@ -102,12 +105,27 @@ test('voice tool route sends one WAV, verifies its record, and rechecks permissi
   });
   h.setMode('reserved2');
   const st = h.getSocialV2State(key);
+  st.wakeConfig.triggers = { question: true, probability: 0 };
+  const command = { type: 'text', data: { text: '唱歌' } };
+  const wake = (...message) => h.evaluateWakeTriggerV2(key, st, { self_id: 42, message }, 'group', '唱歌', '唱歌', false);
+  assert.equal(wake(command), 'voiceRequest');
+  assert.equal(wake({ type: 'at', data: { qq: '789' } }, command), null);
+  assert.equal(wake({ type: 'reply', data: { id: '123' } }, command), null);
+  h.cfg.dsh.model = 'deepseek-flash';
+  assert.equal(wake(command), null);
+  h.cfg.socialV2.voice.ttsModel = REALTIME_VOICE_MODEL;
+  assert.equal(wake(command), 'voiceRequest');
+  h.cfg.socialV2.tools.sendVoice = false;
+  assert.equal(wake(command), null);
+  h.cfg.socialV2.tools.sendVoice = true;
   const server = h.startConsoleServer();
   t.after(async () => { await new Promise(resolve => server.close(resolve)); await h.close(); });
   if (!server.listening) await once(server, 'listening');
-  const post = async (extra = {}, token = st.agentToken) => {
+  const post = async (extra = {}, token = st.agentToken, asAgent = true) => {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/api/socialV2/send-voice`, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'x-console-token': 'fixture-console-token' },
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-token': 'fixture-console-token',
+        ...(asAgent ? { 'x-agent-call': '1', 'x-agent-token': token } : {}) },
       body: JSON.stringify({ key, token, text: line, ...extra }),
     });
     return response.json();
@@ -133,7 +151,7 @@ test('voice tool route sends one WAV, verifies its record, and rechecks permissi
   shouldFail = false;
   changeDuringGeneration = () => { h.socialV2.paused = true; };
   assert.equal((await post()).ok, false);
-  assert.equal((await post()).ok, false);
+  assert.equal((await post({}, st.agentToken, false)).ok, false);
   assert.equal(lookups, 5);
   h.socialV2.paused = false;
   changeDuringGeneration = () => { st.agentToken = 'rotated-fixture'; };
@@ -151,4 +169,21 @@ test('voice tool route sends one WAV, verifies its record, and rechecks permissi
   assert.equal(pair.filter(result => result.verified).length, 1);
   assert.equal(generated.length, 7);
   assert.equal(files.length, 3);
+
+  // One local slot remains; a billing refusal before audio must leave it available after top-up.
+  h.cfg.socialV2.voice.maxPerMinute = 8;
+  for (const event of [
+    { type: 'error', error: { code: 'credit_balance_exhausted' } },
+    failed('insufficient_quota'),
+  ]) {
+    billingDenial = event;
+    const denied = await post();
+    assert.equal(denied.ok, false);
+    assert.ok(denied.error.includes(event.error?.code ?? event.response.status_details.error.code), denied.error);
+    assert.equal(files.length, 3);
+  }
+  billingDenial = undefined;
+  assert.equal((await post()).verified, true);
+  assert.equal((await post()).ok, false);
+  assert.deepEqual(readbacks, [1, 2, 3, 4]);
 });

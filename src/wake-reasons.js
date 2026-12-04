@@ -40,7 +40,7 @@
 // pokeMe = 有人拍的是**机器人自己**（区别于 poke：拍的是别人或不知道）。
 // 以前两者共用一个 'poke'，结果"被拍到自己"这个明确的点对点动作和"群里别人互拍"一样
 // 只拿到优先级 0、也不算定向 —— 实测日志里出现过 poke 被压在一堆概率唤醒后面排队。
-const DIRECT_REASONS = new Set(['atMention', 'nameMention', 'question', 'private', 'pokeMe']);
+const DIRECT_REASONS = new Set(['atMention', 'nameMention', 'question', 'voiceRequest', 'private', 'pokeMe']);
 /** 带前缀的唤醒原因（`keyword:大肥鱼` / `speaker:某人`），同样算"叫到它"。 */
 const DIRECT_PREFIXES = ['keyword:', 'speaker:'];
 
@@ -59,6 +59,7 @@ export function describeWakeReason(reason) {
     case 'atMention': return '@ 了你（或引用了你的消息）';
     case 'nameMention': return '提到了你的名字';
     case 'question': return '向你提了个问题';
+    case 'voiceRequest': return '请你说一句话或唱一小段，由你决定是否用语音回应';
     case 'private': return '在私聊里跟你说话';
     case 'poke': return '有人拍了一拍';
     case 'timeout': return '你设置的潜水时间到了';
@@ -97,6 +98,7 @@ export const WAKE_PRIORITY = Object.freeze({
   // （不写这一条时 wakePriority('pokeMe') 会落到兜底的 0，排在概率唤醒之后。）
   pokeMe: 85,
   question: 80,
+  voiceRequest: 80,
   speaker: 75,
   nameMention: 70,
   keyword: 60,
@@ -148,6 +150,7 @@ export function pickWakeTrigger({
   selfNickname = '',
   speakerId = '',
   speakerLabel = '',
+  allowVoiceRequest = false,
   isDirectedAtAi = () => false
 } = {}) {
   const tr = triggers ?? {};
@@ -158,6 +161,7 @@ export function pickWakeTrigger({
     const nick = String(selfNickname).toLowerCase();
     if (lower.includes('@' + nick) || lower.includes(nick)) return 'nameMention';
   }
+  if (tr.question && allowVoiceRequest && /^(?:请[你您]?\s*)?(?:唱(?:一?首)?歌|说一?句话)[吧呗]?[。！？!?]*$/u.test(String(plainContent ?? '').trim())) return 'voiceRequest';
   if (tr.question && isDirectedAtAi(plainContent)) return 'question';
   if (tr.anyMessage) return 'anyMessage';
   if (Array.isArray(tr.keywords) && tr.keywords.length) {

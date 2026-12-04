@@ -512,7 +512,7 @@ function isSilentMarker(text) {
 
 // DSH MCP 发送类工具：一旦 AI 在回合里调用过这些工具，说明消息已经由工具发出，
 // 桥接应跳过该回合的自动转发，避免“工具发一条 + 自动转发一条”的重复。
-const SEND_TOOL_RE = /^mcp__snowluma__qq_(send_group_message|send_private_message|reply|send_burst|send_message)$/;
+const SEND_TOOL_RE = /^mcp__snowluma__qq_(send_group_message|send_private_message|reply|send_burst|send_message|send_voice)$/;
 function isSendToolName(name) {
   return SEND_TOOL_RE.test(String(name ?? ''));
 }
@@ -2114,8 +2114,11 @@ async function main() {
         const apiKey = await resolveVoiceApiKey(readJsonSafe(path.join(STATE_DIR, 'install.json'), null));
         guard();
         // A preview or failed cloud request can still cost money. Claim its slot before opening the socket.
-        claimVoiceBudget(key, vc);
-        const wav = await renderRealtimeVoice(raw, performance, apiKey, vc);
+        const releaseBudget = claimVoiceBudget(key, vc);
+        const wav = await renderRealtimeVoice(raw, performance, apiKey, vc).catch(error => {
+          if (error.audioBytes === 0 && ['credit_balance_exhausted', 'insufficient_quota'].includes(error.code)) releaseBudget();
+          throw error;
+        });
         guard();
         fs.writeFileSync(outPath, wav, { flag: 'wx', mode: 0o600 });
       } else {
@@ -10821,6 +10824,9 @@ async function main() {
       selfNickname,
       speakerId,
       speakerLabel: event?.sender?.card || event?.sender?.nickname || speakerId,
+      allowVoiceRequest: kind === 'group' && cfg.socialV2?.voice?.enabled === true && v2ToolEnabled('sendVoice')
+        && Array.isArray(event?.message) && event.message.every(seg => seg?.type === 'text')
+        && voiceModel(key) === REALTIME_VOICE_MODEL,
       isDirectedAtAi
     });
   }
@@ -11269,7 +11275,7 @@ async function main() {
     // 群友投诉"爱答不理"。这里给出专用文案，把「必须回」写死。
     if (isDirectedWakeReason(reason)) {
       return `${baseDirected}【唤醒】${key}\n原因：有人在直接跟你说话 —— ${describeWakeReason(reason)}。\n`
-        + '【这次必须回】这一轮**至少要发出一条消息**（qq_send_message / qq_reply / qq_send_sticker 任意一种都算），不能看完就 mark_read 走人。\n'
+        + '【这次必须回】这一轮至少用可用的发送工具回应一次。已发出的语音也算，无需再补一条文字。\n'
         + '根据对方的意思礼貌、自然地回应；简单问题可以简短回答。\n'
         + '先看未读消息弄清对方在说什么再开口；对方在正经说话就好好答，纯玩梗就放松点。\n'
         + '注意：【不要没话硬接】只适用于"没人叫你、你自己瞄到普通闲聊"的情况，**不适用于现在**。\n'
@@ -11285,7 +11291,7 @@ async function main() {
     const preSleepMs = Math.max(0, Number(cfg.socialV2?.wake?.preSleepWaitMs) || 300000);
     return `${tokenLine}【你漏了一次】刚才有人在直接跟你说话 —— ${describeWakeReason(reason)} —— `
       + '但你这一轮**一条消息都没发**，看完就直接收尾了。\n'
-      + '现在补上：**请发一条消息回应**（qq_send_message / qq_reply / qq_send_sticker 都算）。\n'
+      + '现在用可用的发送工具回应一次即可。\n'
       + '可以简短，但要认真理解对方并礼貌回应。'
       + '先看未读消息确认对方说的是什么再开口。\n'
       + `发完再按常规收尾（先 qq_wait_for_messages(timeoutMs=${preSleepMs}) 完成沉睡前观察，再用 qq_mark_read 或 qq_set_wake_config）。`;

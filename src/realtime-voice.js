@@ -81,7 +81,7 @@ export function renderRealtimeVoice(text, performance, apiKey, { maxBytes, maxSe
       clearTimeout(timer);
       if (error) {
         socket.terminate();
-        reject(new Error(error));
+        reject(error instanceof Error ? error : new Error(error));
       } else {
         socket.close();
         resolve(pcmWav(chunks, size));
@@ -114,14 +114,16 @@ export function renderRealtimeVoice(text, performance, apiKey, { maxBytes, maxSe
         size += chunk.length;
         if (size > limit) { finish('OpenAI 语音超过时长、大小上限'); return; }
         chunks.push(chunk);
+      } else if (event.type === 'error' || (event.type === 'response.done' && event.response?.status === 'failed')) {
+        const reported = event.error?.code ?? event.response?.status_details?.error?.code;
+        const code = typeof reported === 'string' && /^[a-z_]{1,60}$/.test(reported) ? reported : undefined;
+        const failure = new Error('OpenAI 语音请求失败' + (code ? `（${code}）` : ''));
+        finish(Object.assign(failure, { code, audioBytes: size }));
       } else if (event.type === 'response.done') {
         if (!requested || event.response?.status !== 'completed' || !size || size % 2) {
           finish('OpenAI 未返回完整语音'); return;
         }
         finish();
-      } else if (event.type === 'error') {
-        const code = String(event.error?.code ?? '');
-        finish('OpenAI 语音请求失败' + (/^[a-z_]{1,60}$/.test(code) ? `（${code}）` : ''));
       }
     });
   });
