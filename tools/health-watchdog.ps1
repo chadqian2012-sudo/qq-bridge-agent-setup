@@ -21,6 +21,7 @@
 param([Alias('DirectDemoPath')][string]$DirectAppPath, [switch]$RegisterDirectApp)
 
 if ($DirectAppPath -or $RegisterDirectApp) {
+  $ErrorActionPreference = 'Stop'
   $app = Get-Item -LiteralPath $DirectAppPath -ErrorAction Stop
   if ($app.PSIsContainer -or $app.Extension -ne '.exe') { throw 'Select the QQ assistant executable.' }
 
@@ -53,7 +54,12 @@ if ($DirectAppPath -or $RegisterDirectApp) {
 
   # The application acknowledges recovery on startup. A failed launch leaves the
   # registration available for the next scheduled attempt.
-  Start-Process -FilePath $app.FullName -WorkingDirectory $app.DirectoryName -ErrorAction Stop
+  $startInfo = New-Object Diagnostics.ProcessStartInfo
+  $startInfo.FileName = $app.FullName
+  $startInfo.WorkingDirectory = $app.DirectoryName
+  $startInfo.UseShellExecute = $false
+  $launched = [Diagnostics.Process]::Start($startInfo)
+  $launched.Dispose()
   return
 }
 
