@@ -937,13 +937,11 @@ if (cfg.socialV2?.tools?.getImages !== false) {
   );
 }
 
-// ── 视频封面帧工具 ────────────────────────────────────────────────────────
-// 当前模型没有 video 模态：这里返回的是视频的**封面帧图片**加上时长/分辨率。
-// 桥接侧下载视频并用 SnowLuma 自带的 ffmpeg 原生模块抽帧（子进程执行，崩溃不影响桥接）。
+// 视频按时间返回图片，并附上可用的对白转写。
 if (cfg.socialV2?.tools?.getVideo !== false) {
   server.tool(
     'qq_get_message_video',
-    '获取指定 QQ 消息里视频的封面帧，并以图像内容返回给模型，同时给出时长与分辨率。当消息文本里出现 [视频] 时调用。返回的是沿时间轴均匀抽的多帧画面，以及（如果视频有声音）本地识别出的音频文字。需要讨论视频内容时，只根据这些帧和转写来描述，不要编造没看到的细节。二代模式下必须携带会话令牌。注意：QQ 侧的媒体缓存大约 1 小时后会被清理，取不到就如实告诉群友「这条太早了，看不了」，不要反复重试同一个 messageId。',
+    '查看指定 QQ 消息中的视频。[视频] 可用此工具读取带时间的画面、时长、分辨率和可用的对白转写。只有一张画面时只能描述该帧。二代模式下必须携带会话令牌。旧消息的媒体可能已被 QQ 清理。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       messageId: z.union([z.number(), z.string()]).describe('要查看的消息 id（QQ 消息 id 可为负数）'),
@@ -975,7 +973,7 @@ if (cfg.socialV2?.tools?.getVideo !== false) {
         // 视频里的声音：桥接侧已经抽音轨做了本地识别，这里把文字一起给模型。
         const tr = data.transcript;
         if (tr?.ok && String(tr.text ?? '').trim()) {
-          content.push({ type: 'text', text: `视频里的声音（本地识别，可能有少量错字，约 ${Number(tr.seconds) || 0}s）：\n${String(tr.text).trim()}` });
+          content.push({ type: 'text', text: `视频里的声音（本地识别，可能有少量错字，约 ${Number(tr.seconds) || 0}s）：\n${String(tr.text).trim()}${tr.truncated && tr.note ? '\n' + tr.note : ''}` });
         } else if (tr && !tr.ok) {
           content.push({ type: 'text', text: `视频音轨没能转写：${tr.error}` });
         }

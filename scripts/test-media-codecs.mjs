@@ -6,6 +6,7 @@
 //
 // 运行：node scripts/test-media-codecs.mjs
 import fs from 'node:fs';
+import { defaultFfmpegPath } from '../src/voice-core.js';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -13,9 +14,11 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
-const FFMPEG = path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe');
+const FFMPEG = defaultFfmpegPath();
 const PROBE = path.join(ROOT, 'tools', 'media-probe.mjs');
 
+const ready = await probe(['check']);
+if (!ready.ok) throw new Error(ready.error);
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'codec-matrix-'));
 
 function run(bin, args, timeoutMs = 120000) {
@@ -145,8 +148,12 @@ for (const c of IMAGE_CASES) {
   if (!info.ok) { check(c.name, false, `probe 失败：${info.error}`); continue; }
   const converted = path.join(work, `${c.out}.out.jpg`);
   const conv = await probe(['to-image', out, converted, 'jpg', '1600']);
-  const animOk = info.kind !== 'animated' || true;
-  check(`${c.name} [${info.kind}]`, conv.ok && fs.existsSync(converted) && animOk, conv.ok ? `${info.width}x${info.height} → JPG ${Math.round(conv.bytes / 1024)}KB` : `转码失败：${conv.error}`);
+  check(`${c.name} [${info.kind}]`, conv.ok && fs.existsSync(converted), conv.ok ? `${info.width}x${info.height} → JPG ${Math.round(conv.bytes / 1024)}KB` : `转码失败：${conv.error}`);
+  if (c.name === 'webp动图' || c.name === 'apng') {
+    const frames = await probe(['frames', out, path.join(work, c.out + '-frames'), '4', '1280']);
+    const images = (frames.frames ?? []).map(frame => fs.readFileSync(frame.file));
+    check(c.name + ' 保留画面变化', images.length === 4 && images.some(image => !image.equals(images[0])));
+  }
 }
 
 console.log('');
