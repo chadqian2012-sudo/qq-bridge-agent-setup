@@ -5,6 +5,8 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using Microsoft.Win32;
+using Forms = System.Windows.Forms;
+using Drawing = System.Drawing;
 
 namespace QqBridgeDirect;
 
@@ -18,6 +20,9 @@ internal partial class MainForm : Window
     private readonly string preferencesFile;
     private readonly string marker;
     private readonly Preferences preferences;
+    private readonly Forms.NotifyIcon tray;
+    private readonly Forms.ContextMenuStrip trayMenu = new();
+    private readonly Drawing.Icon? appIcon;
     private CancellationTokenSource? operation;
     private string gatewayFile = "";
     private bool chat, closeRequested;
@@ -28,6 +33,18 @@ internal partial class MainForm : Window
         this.preferencesFile = preferencesFile;
         this.marker = marker;
         InitializeComponent();
+        appIcon = Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
+        trayMenu.Items.Add("打开窗口", null, (_, _) => RestoreWindow());
+        trayMenu.Items.Add("退出程序", null, (_, _) => ExitApplication());
+        tray = new Forms.NotifyIcon
+        {
+            Icon = appIcon ?? Drawing.SystemIcons.Application,
+            ContextMenuStrip = trayMenu,
+            Text = "QQ 群助手 · 群聊已暂停",
+            Visible = true
+        };
+        tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) RestoreWindow(); };
+        Application.Current.SessionEnding += OnSessionEnding;
         try { preferences = Preferences.Load(preferencesFile); }
         catch (Exception e) when (FileError(e))
         {
@@ -176,6 +193,7 @@ internal partial class MainForm : Window
 
     private void UpdateHome()
     {
+        tray.Text = "QQ 群助手 · " + ChatState.Text;
         var option = ModelBox.SelectedItem as ModelOption;
         HomeModel.Text = option == null ? "等待查询可用模型" : option.Id;
         var target = GroupIdBox.Text.Trim();
@@ -403,17 +421,41 @@ internal partial class MainForm : Window
         operation?.Cancel();
     }
 
+    internal void RestoreWindow()
+    {
+        if (closeRequested) return;
+        Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    internal void ExitApplication()
+    {
+        closeRequested = true;
+        if (operation != null) Stop();
+        else Close();
+    }
+
+    private void OnSessionEnding(object sender, SessionEndingCancelEventArgs e) => closeRequested = true;
+
     protected override void OnClosing(CancelEventArgs e)
     {
         base.OnClosing(e);
-        if (operation != null)
-        {
-            e.Cancel = true;
-            closeRequested = true;
-            Stop();
-            return;
-        }
+        if (e.Cancel || closeRequested) return;
+        e.Cancel = true;
+        Hide();
         SavePreferences();
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        Application.Current.SessionEnding -= OnSessionEnding;
+        if (operation != null) Stop();
+        SavePreferences();
+        tray.Dispose();
+        trayMenu.Dispose();
+        appIcon?.Dispose();
+        base.OnClosed(e);
     }
 
     private void SavePreferences()
