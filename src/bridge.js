@@ -7100,9 +7100,7 @@ async function main() {
           return;
         }
 
-        // ── 视频封面帧端点（MCP qq_get_message_video 走这里） ──────────────────
-        // 模型没有 video 模态，所以这里返回的是「封面帧图片 + 时长/分辨率」，
-        // 由 AI 按图片理解。单飞（videoFrameBusy）避免 AI 连续取多条视频时把 CPU 打满。
+        // 视频以带时间的画面和可用的对白返回；同一时间只解码一条。
         if (req.method === 'GET' && url.pathname === '/api/media/video') {
           const guard = guardMediaEndpoint(req, url, {
             flag: 'getVideo',
@@ -7112,7 +7110,7 @@ async function main() {
           if (guard.error) { sendJson({ ok: false, error: guard.error }, guard.status ?? 403); return; }
           const { key, messageId } = guard;
           if (videoFrameBusy) {
-            sendJson({ ok: false, error: '正在提取另一条视频的封面，稍后再试' });
+            sendJson({ ok: false, error: '正在读取另一条视频，稍后再试' });
             return;
           }
           videoFrameBusy = true;
@@ -7120,7 +7118,7 @@ async function main() {
             const startedAt = Date.now();
             const result = await getMessageVideoFrame(messageId);
             if (!result.ok) {
-              log(`[视频] ${key} ${messageId} 取封面失败：${result.error}`);
+              log(`[视频] ${key} ${messageId} 读取失败：${result.error}`);
               sendJson({ ok: false, error: result.error });
               return;
             }
@@ -7971,11 +7969,7 @@ async function main() {
     return extractMediaFromSegments(segments).filter((m) => m.kind === 'image' || m.kind === 'face');
   }
 
-  // ── 视频封面帧 ───────────────────────────────────────────────────────────
-  // 当前模型没有 video 模态，所以「看视频」= 下载视频 → 抽一帧封面 → 按图片交给模型。
-  // 抽帧不额外安装 ffmpeg：SnowLuma 自带 native/ffmpeg/ffmpegAddon.<platform>.<arch>.node，
-  // 实测可直接在普通 Node 里加载，getVideoInfo() 会返回 { width, height, duration, videoCodec, image }。
-  // 但它是原生模块（段错误会带走整个进程），因此固定在**子进程** tools/video-frame.mjs 里跑。
+  // FFmpeg 无法抽取多帧时，在子进程用 SnowLuma 原生模块读取单张封面。
   const VIDEO_ADDON_NAME = `ffmpegAddon.${process.platform}.${process.arch}.node`;
   const VIDEO_MAX_BYTES_DEFAULT = 32 * 1024 * 1024;
   const VIDEO_FRAME_TIMEOUT_MS = 60000;
@@ -8007,8 +8001,7 @@ async function main() {
         timeout: timeoutMs,
         windowsHide: true,
         encoding: 'utf8',
-        maxBuffer: 4 * 1024 * 1024,
-        env: { ...process.env, QQ_BRIDGE_FFMPEG_DIR: path.join(ROOT, 'tools', 'ffmpeg') }
+        maxBuffer: 4 * 1024 * 1024
       }, (error, stdout) => {
         const text = String(stdout ?? '').trim();
         if (text) {
@@ -8020,10 +8013,6 @@ async function main() {
         resolve({ ok: false, error: error ? (error.killed ? `处理超时(${timeoutMs}ms)` : error.message) : '没有输出' });
       });
     });
-  }
-
-  function ffmpegAvailable() {
-    return fs.existsSync(path.join(ROOT, 'tools', 'ffmpeg', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'));
   }
 
   /** 只做容器嗅探，用来快速判断"是不是静图"，避免每张图都起一次 ffprobe。 */
@@ -8050,11 +8039,11 @@ async function main() {
     // APNG 在 PNG 里带 acTL 块；动画 WebP 带 ANIM 块。没有这两块的直接放行，省一次子进程。
     if (container === 'png' && !buffer.includes(Buffer.from('acTL'))) return { frames: [{ buffer, mimeType: 'image/png' }] };
     if (container === 'webp' && !buffer.includes(Buffer.from('ANIM'))) return { frames: [{ buffer, mimeType: 'image/webp' }] };
-    if (!ffmpegAvailable()) return { frames: [{ buffer, mimeType: mimeType || 'image/jpeg' }] };
     const dir = mediaTempDir();
     const stamp = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const ext = container === 'gif' ? 'gif' : container === 'webp' ? 'webp' : container === 'png' ? 'png' : 'bin';
     const srcPath = path.join(dir, `${stamp}.${ext}`);
+    const outPath = path.join(dir, `${stamp}-conv.jpg`);
     try {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(srcPath, buffer);
@@ -8083,7 +8072,6 @@ async function main() {
         return null;
       }
       // 模型只认 PNG/JPEG/GIF/WebP；其它格式一律转 JPG。
-      const outPath = path.join(dir, `${stamp}-conv.jpg`);
       const conv = await runMediaProbe(['to-image', srcPath, outPath, 'jpg', '1600'], 60000);
       if (conv.ok && fs.existsSync(outPath)) {
         log(`[媒体] 已把 ${probe.format || container}（${probe.width}x${probe.height}）转成 JPG 交给模型`);
@@ -8096,6 +8084,7 @@ async function main() {
       return null;
     } finally {
       try { fs.unlinkSync(srcPath); } catch {}
+      try { fs.rmSync(outPath, { force: true }); } catch {}
     }
   }
 
@@ -8186,15 +8175,13 @@ async function main() {
       fs.writeFileSync(videoPath, fetched.buffer);
       const meta = { duration: 0, width: 0, height: 0, videoCodec: '', videoBytes: fetched.buffer.length };
       // 首选 ffmpeg：一次拿多帧
-      if (ffmpegAvailable()) {
-        const probe = await runMediaProbe(['probe', videoPath], 30000);
-        if (probe.ok) {
-          meta.duration = Number(probe.duration) || 0;
-          meta.width = Number(probe.width) || 0;
-          meta.height = Number(probe.height) || 0;
-          meta.videoCodec = String(probe.videoCodec ?? '');
-          meta.audioCodec = String(probe.audioCodec ?? '');
-        }
+      const probe = await runMediaProbe(['probe', videoPath], 30000);
+      if (probe.ok) {
+        meta.duration = Number(probe.duration) || 0;
+        meta.width = Number(probe.width) || 0;
+        meta.height = Number(probe.height) || 0;
+        meta.videoCodec = String(probe.videoCodec ?? '');
+        meta.audioCodec = String(probe.audioCodec ?? '');
         // 抽帧数按时长自适应。固定 6 帧对长视频太稀：60 秒的视频平均 10 秒才一帧，
         // 中间发生了什么完全看不到。约每 2 秒一帧，钳在 6~12 帧之间（12 帧 ≈ 最多 12 张图）。
         const videoFrameCount = meta.duration > 0
@@ -8249,7 +8236,6 @@ async function main() {
    * QQ 语音和"视频里的声音"共用这一条链路。
    */
   async function transcribeMediaFile(inputPath, { maxSeconds = VOICE_STT_MAX_SECONDS, label = '' } = {}) {
-    if (!ffmpegAvailable()) return { ok: false, error: '缺少 tools/ffmpeg，无法转成识别所需的 16kHz WAV' };
     const dir = mediaTempDir();
     const wavPath = path.join(dir, `stt-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.wav`);
     try {
@@ -8636,7 +8622,7 @@ async function main() {
     }
     if (hasVideo) {
       lines.push(currentMode === 'reserved2'
-        ? `【视频】本条消息含视频（消息ID=${messageRef}）。模型看不了视频本身，只能看封面帧；想看就调用 mcp__snowluma__qq_get_message_video，参数 key="${key}", messageId="${messageRef}"（会返回封面图 + 时长/分辨率）。`
+        ? `【视频】本条消息含视频（消息ID=${messageRef}）。调用 mcp__snowluma__qq_get_message_video 查看按时间排列的画面和可用的对白，参数 key="${key}", messageId="${messageRef}"。如果只取到封面，就只描述封面。`
         : `【视频】本条消息含视频（消息ID=${messageRef}）。`);
     }
     if (hasVoice) {

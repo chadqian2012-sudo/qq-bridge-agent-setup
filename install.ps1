@@ -47,6 +47,10 @@ try {
   & $npm ci --no-audit --no-fund
   if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
 } finally { Pop-Location }
+& $node (Join-Path $root 'tools\media-probe.mjs') check
+if ($LASTEXITCODE -ne 0) {
+  Write-Warning 'Video frames and audio transcription require FFmpeg and FFprobe. Set FFMPEG_PATH and FFPROBE_PATH or add both tools to PATH. The native single-frame fallback is still available.'
+}
 $config = Get-Content -LiteralPath (Join-Path $root 'config.example.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $config.snowluma.accessToken = $http.accessToken
 $config.snowluma | Add-Member -MemberType NoteProperty -Name wsAccessToken -Value $ws.accessToken -Force

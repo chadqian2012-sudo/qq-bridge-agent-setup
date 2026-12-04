@@ -6,6 +6,8 @@ The bridge depends on the separately distributed `@snowluma/sdk` and `@snowluma/
 
 ## Before installation
 
+For group video analysis, make FFmpeg and FFprobe available to the bridge account. Each program is located using its environment override (`FFMPEG_PATH` or `FFPROBE_PATH`), then `tools/ffmpeg/`, then PATH. Run `node tools/media-probe.mjs check` to verify both executables. The bridge returns timestamped JPEG frames and available dialogue. Without the CLI tools it tries a single cover image using the configured SnowLuma installation.
+
 - Install Node.js 22.13 or later, npm and Git. Ensure `node.exe` and `npm.cmd` are on PATH.
 - Install and configure QQ, SnowLuma and DSH yourself. Create a DSH profile and identify the installed DSH `lib/bin.js` and DSH home directory. Configure local OneBot HTTP on port 3000 and WebSocket on port 3001, each with a nonempty access token; the two tokens may differ. Configure SnowLuma's QQ account and injection according to its own documentation and license.
 - Use your own bot QQ, optional owner QQ and allowed groups. This repository contains no personal account or group whitelist. With no groups given, group access remains disabled until configured.

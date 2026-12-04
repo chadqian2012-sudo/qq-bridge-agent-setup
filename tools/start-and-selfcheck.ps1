@@ -324,6 +324,10 @@ if ($consoleToken) {
 }
 Add-Result '桥接运行参数' $statusOk $statusDetail
 
+$mediaCheck = & $nodeExe (Join-Path $root 'tools\media-probe.mjs') check
+$mediaOK = $LASTEXITCODE -eq 0
+Add-Result '视频多帧与音轨' $mediaOK $(if ($mediaOK) { 'FFmpeg 和 FFprobe 可用' } else { $mediaCheck -join ' ' })
+
 
 $selfTestOk = $false
 $selfTestLines = @()
