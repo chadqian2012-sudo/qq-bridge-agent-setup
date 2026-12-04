@@ -36,8 +36,13 @@ internal sealed class ImportedGateway(Uri http, string httpToken, Uri ws, string
 }
 
 internal sealed record GroupMessage(long Id, string Text);
+internal sealed record GatewayGroup(long Id, string Name)
+{
+    public override string ToString() => string.IsNullOrWhiteSpace(Name) ? Id.ToString() : $"{Name}  ({Id})";
+}
 
 internal sealed class GatewayUnavailable(string message) : UserError(message);
+internal sealed class GatewayRejected(string message) : UserError(message);
 
 internal sealed partial class OneBotGateway(GatewaySettings settings)
 {
@@ -98,14 +103,12 @@ internal sealed partial class OneBotGateway(GatewaySettings settings)
 
     public async Task<ClientWebSocket> OpenVerifiedAsync(CancellationToken cancellation)
     {
-        await CheckHttpIdentityAsync(cancellation);
         if (settings.GroupId is long target)
         {
-            var groups = await PostAsync("get_group_list", new { }, cancellation);
-            if (groups.ValueKind != JsonValueKind.Array
-                || !groups.EnumerateArray().Any(group => group.Number("group_id") == target))
-                throw new UserError("机器人不在目标群，或群号填写错误。");
+            if (!(await ListGroupsAsync(cancellation)).Any(group => group.Id == target))
+                throw new GatewayRejected("机器人不在目标群，或群号填写错误。");
         }
+        else await CheckHttpIdentityAsync(cancellation);
 
         var socket = new ClientWebSocket();
         socket.Options.SetRequestHeader("Authorization", "Bearer " + settings.WebSocketToken);
@@ -128,7 +131,7 @@ internal sealed partial class OneBotGateway(GatewaySettings settings)
 
                 var identity = ReadResult(frame.RootElement, "WebSocket 身份检查");
                 if (identity.Number("user_id") != settings.BotId)
-                    throw new UserError("WebSocket 登录账号和填写的机器人 QQ 不一致。");
+                    throw new GatewayRejected("WebSocket 登录账号和填写的机器人 QQ 不一致。");
                 return socket;
             }
         }
@@ -143,7 +146,7 @@ internal sealed partial class OneBotGateway(GatewaySettings settings)
             socket.Dispose();
             cancellation.ThrowIfCancellationRequested();
             if (status is 401 or 403)
-                throw new UserError("SnowLuma WebSocket 鉴权失败，请核对 WebSocket 令牌。");
+                throw new GatewayRejected("SnowLuma WebSocket 鉴权失败，请核对 WebSocket 令牌。");
             if (status is 0 or 101 or 408 or 429 or >= 500)
                 throw new GatewayUnavailable("暂时无法连接 SnowLuma WebSocket。");
             throw new UserError($"SnowLuma WebSocket 握手返回 {status}，请核对地址及正向 WebSocket 服务。");
@@ -159,7 +162,16 @@ internal sealed partial class OneBotGateway(GatewaySettings settings)
     {
         var identity = await PostAsync("get_login_info", new { }, cancellation);
         if (identity.Number("user_id") != settings.BotId)
-            throw new UserError("HTTP 登录账号和填写的机器人 QQ 不一致。");
+            throw new GatewayRejected("HTTP 登录账号和填写的机器人 QQ 不一致。");
+    }
+
+    public async Task<GatewayGroup[]> ListGroupsAsync(CancellationToken cancellation)
+    {
+        await CheckHttpIdentityAsync(cancellation);
+        var groups = await PostAsync("get_group_list", new { }, cancellation);
+        if (groups.ValueKind != JsonValueKind.Array) throw new UserError("SnowLuma 未返回群列表。");
+        return groups.EnumerateArray().Select(group => new GatewayGroup(group.Number("group_id"), group.String("group_name")))
+            .Where(group => group.Id > 0).DistinctBy(group => group.Id).OrderBy(group => group.Name).ToArray();
     }
 
     public async Task SendTextAsync(long groupId, string reply, CancellationToken cancellation)
@@ -184,7 +196,7 @@ internal sealed partial class OneBotGateway(GatewaySettings settings)
         {
             using var response = await LocalClient.SendAsync(request, deadline.Token);
             if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
-                throw new UserError("SnowLuma HTTP 鉴权失败，请核对 HTTP 令牌。");
+                throw new GatewayRejected("SnowLuma HTTP 鉴权失败，请核对 HTTP 令牌。");
             if ((int)response.StatusCode is 408 or 429 or >= 500)
                 throw new GatewayUnavailable(action == "send_group_msg"
                     ? "SnowLuma 未确认发送结果。"

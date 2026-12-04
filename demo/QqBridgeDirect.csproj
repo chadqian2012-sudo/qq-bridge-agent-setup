@@ -2,13 +2,14 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <UseWindowsForms>true</UseWindowsForms>
-    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>QQBridgeDirect</AssemblyName>
-    <Version>0.1.2</Version>
-    <Product>QQ 群助手直连 Demo</Product>
+    <ApplicationIcon>App.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <Product>QQ 群助手</Product>
+    <Description>通过模型 API 和 SnowLuma 接入 QQ 群聊</Description>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>

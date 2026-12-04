@@ -1,3 +1,7 @@
+global using System.IO;
+global using System.Net.Http;
+using System.Windows;
+
 namespace QqBridgeDirect;
 
 internal static class Program
@@ -9,7 +13,7 @@ internal static class Program
         if (!first)
             return;
 
-        ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm());
+        var application = new Application();
+        application.Run(new MainForm(Preferences.DefaultFile, Environment.ProcessPath! + ".watch"));
     }
 }

@@ -1,36 +1,41 @@
-# QQ 群助手直连 Demo
+# QQ 群助手 1.0
 
-这是 Windows x64 上的独立文字群聊 Demo。SnowLuma 处理 QQ 收发，程序通过 HTTPS 调用所选服务商的官方模型接口。
+Windows x64 单文件应用。QQ 由本机 SnowLuma 收发，模型由你选择的 API 提供。打开软件时群聊始终暂停。
 
-## 从停止状态开始
+## 第一次配置
 
-1. 打开 EXE。选择 DeepSeek 或 OpenAI，填写对应的 API 密钥，再点「获取模型」。下拉框只列出服务商为这把密钥返回、且 Demo 已适配的文字模型。更换密钥或服务商时会清空模型列表，输入框始终遮挡密钥，只在提示中显示头 5 位和末 4 位。点「测试模型」可发送固定测试文字，运行记录会显示 API 回报的模型及可用的速度、用量信息。
-2. 点「导入 OneBot 配置」，选择 SnowLuma 安装目录下的 `config/onebot_<机器人QQ>.json`。导入会读取本机 HTTP 和正向 WebSocket 地址、各自的令牌及机器人 QQ。也可以手动填写。请在 SnowLuma 里开启两项服务，WebSocket 使用 Universal 模式。
-3. 填写一个群号，点「测试网关」。它会核对 HTTP 和 WebSocket 的登录身份，并验证机器人已经入群。这一步不会发 QQ 消息。
-4. 在旧群助手暂停该群回复后，点「开启群聊」。在指定群里 @ 机器人并带一句文字。收到的文字和本次运行中近期已回复的问答会发到所选服务商。点「停止」即可关闭监听并清除这段临时上下文。
+1. 双击 `QQ 群助手.exe`，在工作台选「连接模型」。选择 DeepSeek 或 OpenAI，粘贴密钥，点「查询模型」。从账号返回的下拉列表选择模型。
+2. 在「试问模型」输入自己的问题。回答下方会显示耗时，以及服务商回报的模型、搜索调用和实际速度。试问只发送给模型服务商。
+3. 打开「QQ 连接」。软件会尝试读取常见 SnowLuma 安装目录中的单一 OneBot 配置。也可以选择 `config/onebot_<机器人QQ>.json`。有多个配置时，请选择要登录的机器人。
+4. 点「获取群列表」选群，再点「验证 QQ 连接」。已知群号也可以直接输入。验证会核对 HTTP、正向 WebSocket 和机器人的入群状态。
+5. 需要接收消息时，在工作台点「开启群聊」。软件只处理一个指定群内真正 @ 助手的文字。点「暂停群聊」会断开接收、取消进行中的问答，并清除本轮群聊上下文。
 
-程序在本机内存中保留凭据、近期对话和运行记录。监听只处理指定群内真实 @ 助手的文字。模型与 QQ 发送各有超时，连接错误会显示在运行记录里。默认直连官方模型地址，需要走 Windows 代理时可勾「使用系统代理」。
+程序记住服务商、非敏感连接选项和指定群。模型密钥和网关令牌只进内存。重新打开时，手动录入的令牌需再填；通过 OneBot 文件导入的令牌会从原文件重新读取。QQ 登录和 SnowLuma 需在本机预先配置好。
 
-## 搜索、思考和速度
+## 模型会随账号目录变化
 
-- 默认勾选「允许联网搜索」。模型按问题决定是否调用官方搜索工具。可以问「联网搜索这个问题并给出来源」。群回复会带上 API 返回的来源链接。
-- DeepSeek 的 Flash 和 V4 Pro 都可选，支持关闭、低、高、最高四档思考强度。两种模型使用各自适配的官方联网工具。 [DeepSeek Responses API](https://api-docs.deepseek.com/guides/responses_api/) · [DeepSeek 网页工具](https://api-docs.deepseek.com/guides/web_tools/)
-- OpenAI 的思考范围随模型切换。GPT-6.1 Sol、GPT-6.2 Sol、GPT-6.2 Astra 可选标准、Fast 和 UltraFast。速度默认为标准。账号权限和费用以服务商为准，运行记录显示实际回报的速度。 [OpenAI 模型](https://developers.openai.com/api/docs/models) · [Fast](https://developers.openai.com/api/docs/guides/fast-mode) · [UltraFast](https://developers.openai.com/api/docs/guides/ultrafast-mode)
+- 搜索在已适配的模型上默认开启，由模型决定何时使用。试问显示返回的来源。思考强度和响应速度会随模型切换，支持加速的 OpenAI 型号可选 Fast 或 UltraFast，实际档位以回执为准。加速和搜索可能产生额外费用。[OpenAI 联网搜索](https://developers.openai.com/api/docs/guides/tools-web-search) · [Fast](https://developers.openai.com/api/docs/guides/fast-mode) · [UltraFast](https://developers.openai.com/api/docs/guides/ultrafast-mode)
+- DeepSeek 读取目录报告的思考档位、上下文和输出上限。「查询余额」显示官方接口返回的各币种余额。[DeepSeek 模型目录](https://api-docs.deepseek.com/api/list-models/) · [联网工具](https://api-docs.deepseek.com/guides/web_tools/) · [余额接口](https://api-docs.deepseek.com/api/get-user-balance/)
+- 接入其他服务时选「OpenAI 兼容服务」，填写 API 根地址，如 `http://localhost:11434/v1`。选择服务商支持的 Chat Completions 或 Responses。服务须提供 `GET /models`。本机服务可使用 HTTP 并按需留空密钥，远程服务使用 HTTPS。新出现的文字模型可以直接试问。
+- 运行记录只保留在当前窗口。群聊上下文最多保留四组已确认发送的问答。重复消息会过滤，发信回执丢失后不会自动补发。网关临时断线后，重试间隔从 2 秒逐步增加到 30 秒。账号或鉴权不匹配会停止监听。
 
-先停止群聊即可调整这些选项，再按需要重新开启。
+## 看门狗只恢复软件窗口
 
-## 断线恢复与看门狗
+在已登记的电脑上，Windows 每分钟检查一次。只有手动开启群聊才会登记本次保护。若软件异常退出，看门狗将重新打开程序。恢复后的窗口仍在暂停状态，需要重新输入模型密钥、手动开启群聊。手动暂停或正常退出会撤销本次保护。
 
-开启群聊后，网关临时断开会自动重连。每次重连都会重新核对机器人账号和目标群。刚才已发出的问答仍留在内存里，发信结果不明的消息不自动补发。点「停止」可随时中止重连。
-
-Windows 计划任务可用 `tools/health-watchdog.ps1 -DirectDemoPath <EXE 路径>` 监护这个版本。群聊运行期间程序崩溃时，任务只重新打开一次程序。窗口恢复到停止状态，密钥需重新输入。手动停止时程序会清除看门狗登记，旧版计划任务可保持停用。
-
-## 构建一个可独立运行的 EXE
-
-使用 .NET 10 SDK，从仓库根目录执行：
+便携包放到固定且可写的位置后，在该目录的 PowerShell 中运行下面的命令，即可为当前 Windows 用户登记看门狗一次。已有同名任务指向另一份软件时，登记命令会保留原任务。任务名为 `QQDSH-DirectDemoWatchdog`。
 
 ```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\watchdog\health-watchdog.ps1 -DirectAppPath ".\QQ 群助手.exe" -RegisterDirectApp
+```
+
+## 从源码构建
+
+在仓库根目录使用 Windows x64 和 .NET 10 SDK。
+
+```powershell
+dotnet run --project scripts/direct-validation/DirectValidation.csproj -c Release
 dotnet publish ./demo/QqBridgeDirect.csproj -c Release -r win-x64 --self-contained true
 ```
 
-输出位于 `demo/bin/Release/net10.0-windows/win-x64/publish/QQBridgeDirect.exe`。EXE 已包含运行所需的 .NET 组件。QQ 登录和 SnowLuma 是外部运行条件。
+生成的单个程序位于 `demo/bin/Release/net10.0-windows/win-x64/publish/QQBridgeDirect.exe`。便携包将它命名为 `QQ 群助手.exe`，附带的两个看门狗脚本来自仓库 `tools` 目录。

@@ -24,15 +24,17 @@ internal sealed class GroupBridge(GatewaySettings gatewaySettings, ModelSettings
         var retrySeconds = 2;
         while (true)
         {
+            Stopwatch? connected = null;
             try
             {
                 using var socket = await gateway.OpenVerifiedAsync(cancellation);
-                retrySeconds = 2;
+                connected = Stopwatch.StartNew();
                 await RunConnectionAsync(gateway, socket, groupId, seen, history, progress, cancellation);
             }
             catch (GatewayUnavailable error)
             {
                 cancellation.ThrowIfCancellationRequested();
+                if (connected?.Elapsed >= TimeSpan.FromSeconds(30)) retrySeconds = 2;
                 progress.Report(new("等待网关恢复", $"{error.Message} {retrySeconds} 秒后重连。"));
                 await Task.Delay(TimeSpan.FromSeconds(retrySeconds), cancellation);
                 retrySeconds = Math.Min(retrySeconds * 2, 30);
@@ -126,7 +128,7 @@ internal sealed class GroupBridge(GatewaySettings gatewaySettings, ModelSettings
                 var details = tier.Length > 0 ? $"，API 实际速度 {tier}" : "";
                 progress.Report(new("群聊监听中", $"SnowLuma 已确认发送（{elapsed.Elapsed.TotalSeconds:F1} 秒{details}）。", ReplySent: true));
             }
-            catch (UserError error)
+            catch (UserError error) when (error is not GatewayRejected)
             {
                 progress.Report(new("群聊监听中", error.Message));
             }

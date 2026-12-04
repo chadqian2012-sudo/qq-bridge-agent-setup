@@ -18,24 +18,48 @@
 #
 # Quiet by design: writes to state\watchdog.log only when it acts, watches, or fails.
 
-param([string]$DirectDemoPath)
+param([Alias('DirectDemoPath')][string]$DirectAppPath, [switch]$RegisterDirectApp)
 
-if ($DirectDemoPath) {
-  $demo = Get-Item -LiteralPath $DirectDemoPath -ErrorAction Stop
-  if ($demo.PSIsContainer -or $demo.Extension -ne '.exe') { throw 'Select the direct demo executable.' }
+if ($DirectAppPath -or $RegisterDirectApp) {
+  $ErrorActionPreference = 'Stop'
+  $app = Get-Item -LiteralPath $DirectAppPath -ErrorAction Stop
+  if ($app.PSIsContainer -or $app.Extension -ne '.exe') { throw 'Select the QQ assistant executable.' }
 
-  $marker = $demo.FullName + '.watch'
+  if ($RegisterDirectApp) {
+    $wrapper = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'run-hidden.vbs') -ErrorAction Stop).FullName
+    $arguments = '//B "{0}" "{1}" -DirectAppPath "{2}"' -f $wrapper, $PSCommandPath, $app.FullName
+    $taskName = 'QQDSH-DirectDemoWatchdog'
+    $hostExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $existing = Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object TaskName -eq $taskName
+    if ($existing) {
+      if ($existing.Actions.Count -eq 1 -and $existing.Actions[0].Execute -eq $hostExe -and $existing.Actions[0].Arguments -eq $arguments) { return }
+      throw 'This task already protects another installation. Keep it or retarget it explicitly.'
+    }
+    $action = New-ScheduledTaskAction -Execute $hostExe -Argument $arguments
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $options = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $options -ErrorAction Stop | Out-Null
+    return
+  }
+
+  $marker = $app.FullName + '.watch'
   if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { return }
 
   $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-  $running = Get-Process -Name ([WildcardPattern]::Escape($demo.BaseName)) -ErrorAction SilentlyContinue |
-    Where-Object { $_.SessionId -eq $session -and $_.Path -eq $demo.FullName }
+  $running = Get-Process -Name ([WildcardPattern]::Escape($app.BaseName)) -ErrorAction SilentlyContinue |
+    Where-Object { $_.SessionId -eq $session -and $_.Path -eq $app.FullName }
   if ($running) { return }
 
-  # Consume the registration once before recovering the stopped window.
-  try { Remove-Item -LiteralPath $marker -ErrorAction Stop }
-  catch [System.Management.Automation.ItemNotFoundException] { return }
-  Start-Process -FilePath $demo.FullName -WorkingDirectory $demo.DirectoryName -ErrorAction Stop
+  # The application acknowledges recovery on startup. A failed launch leaves the
+  # registration available for the next scheduled attempt.
+  $startInfo = New-Object Diagnostics.ProcessStartInfo
+  $startInfo.FileName = $app.FullName
+  $startInfo.WorkingDirectory = $app.DirectoryName
+  $startInfo.UseShellExecute = $false
+  $launched = [Diagnostics.Process]::Start($startInfo)
+  $launched.Dispose()
   return
 }
 
