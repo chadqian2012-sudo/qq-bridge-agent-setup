@@ -1,4 +1,6 @@
 node_modules/
+scripts/direct-validation/bin/
+scripts/direct-validation/obj/
 state/
 config.json
 *.log
