@@ -18,6 +18,27 @@
 #
 # Quiet by design: writes to state\watchdog.log only when it acts, watches, or fails.
 
+param([string]$DirectDemoPath)
+
+if ($DirectDemoPath) {
+  $demo = Get-Item -LiteralPath $DirectDemoPath -ErrorAction Stop
+  if ($demo.PSIsContainer -or $demo.Extension -ne '.exe') { throw 'Select the direct demo executable.' }
+
+  $marker = $demo.FullName + '.watch'
+  if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { return }
+
+  $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+  $running = Get-Process -Name ([WildcardPattern]::Escape($demo.BaseName)) -ErrorAction SilentlyContinue |
+    Where-Object { $_.SessionId -eq $session -and $_.Path -eq $demo.FullName }
+  if ($running) { return }
+
+  # Consume the registration once before recovering the stopped window.
+  try { Remove-Item -LiteralPath $marker -ErrorAction Stop }
+  catch [System.Management.Automation.ItemNotFoundException] { return }
+  Start-Process -FilePath $demo.FullName -WorkingDirectory $demo.DirectoryName -ErrorAction Stop
+  return
+}
+
 $ErrorActionPreference = 'SilentlyContinue'
 
 $root        = Split-Path -Parent $PSScriptRoot

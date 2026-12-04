@@ -70,7 +70,7 @@ internal sealed record ModelMessage(
 internal sealed record ModelAnswer(
     string Text, IReadOnlyList<string> Sources, string Model, string ServiceTier, long? ReasoningTokens);
 
-internal sealed class UserError(string message) : Exception(message);
+internal class UserError(string message) : Exception(message);
 
 internal sealed class ModelClient(HttpClient client)
 {

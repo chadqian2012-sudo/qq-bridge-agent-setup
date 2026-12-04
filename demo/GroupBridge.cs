@@ -19,13 +19,36 @@ internal sealed class GroupBridge(GatewaySettings gatewaySettings, ModelSettings
     {
         var groupId = gatewaySettings.GroupId ?? throw new UserError("请填写要开放的群号。");
         var gateway = new OneBotGateway(gatewaySettings);
-        using var socket = await gateway.OpenVerifiedAsync(cancellation);
+        var seen = new Queue<long>(128);
+        var history = new Queue<ModelMessage>(HistoryMessages);
+        var retrySeconds = 2;
+        while (true)
+        {
+            try
+            {
+                using var socket = await gateway.OpenVerifiedAsync(cancellation);
+                retrySeconds = 2;
+                await RunConnectionAsync(gateway, socket, groupId, seen, history, progress, cancellation);
+            }
+            catch (GatewayUnavailable error)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                progress.Report(new("等待网关恢复", $"{error.Message} {retrySeconds} 秒后重连。"));
+                await Task.Delay(TimeSpan.FromSeconds(retrySeconds), cancellation);
+                retrySeconds = Math.Min(retrySeconds * 2, 30);
+            }
+        }
+    }
+
+    private async Task RunConnectionAsync(OneBotGateway gateway, ClientWebSocket socket, long groupId,
+        Queue<long> seen, Queue<ModelMessage> history, IProgress<BridgeUpdate> progress, CancellationToken cancellation)
+    {
         using var session = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         var inbox = Channel.CreateBounded<GroupMessage>(4);
         progress.Report(new("群聊监听中", "HTTP、WebSocket 和目标群已验证。等待群成员 @ 助手。"));
 
-        var receive = ReadMentionsAsync(socket, groupId, inbox.Writer, progress, session.Token);
-        var reply = ReplyAsync(gateway, groupId, inbox.Reader, progress, session.Token);
+        var receive = ReadMentionsAsync(socket, groupId, seen, inbox.Writer, progress, session.Token);
+        var reply = ReplyAsync(gateway, groupId, history, inbox.Reader, progress, session.Token);
         try
         {
             await await Task.WhenAny(receive, reply);
@@ -40,39 +63,40 @@ internal sealed class GroupBridge(GatewaySettings gatewaySettings, ModelSettings
     }
 
     private async Task ReadMentionsAsync(
-        ClientWebSocket socket, long groupId, ChannelWriter<GroupMessage> inbox,
+        ClientWebSocket socket, long groupId, Queue<long> seen, ChannelWriter<GroupMessage> inbox,
         IProgress<BridgeUpdate> progress, CancellationToken cancellation)
     {
-        var seen = new Queue<long>(128);
         try
         {
             while (true)
             {
                 using var frame = await OneBotGateway.ReceiveAsync(socket, cancellation)
-                    ?? throw new UserError("SnowLuma WebSocket 已断开，群聊已停止。");
+                    ?? throw new GatewayUnavailable("SnowLuma WebSocket 已断开。");
                 var message = OneBotGateway.ReadMention(frame.RootElement, gatewaySettings.BotId, groupId);
                 if (message is null || seen.Contains(message.Id))
                     continue;
 
+                if (!inbox.TryWrite(message))
+                {
+                    progress.Report(new("群聊监听中", "等待回复的消息已满，一条新的 @ 未入队。"));
+                    continue;
+                }
                 if (seen.Count == 128)
                     seen.Dequeue();
                 seen.Enqueue(message.Id);
-                if (!inbox.TryWrite(message))
-                    progress.Report(new("群聊监听中", "等待回复的消息已满，一条新的 @ 未入队。"));
             }
         }
         catch (WebSocketException)
         {
             cancellation.ThrowIfCancellationRequested();
-            throw new UserError("SnowLuma WebSocket 已断开，群聊已停止。");
+            throw new GatewayUnavailable("SnowLuma WebSocket 已断开。");
         }
     }
 
     private async Task ReplyAsync(
-        OneBotGateway gateway, long groupId, ChannelReader<GroupMessage> inbox,
+        OneBotGateway gateway, long groupId, Queue<ModelMessage> history, ChannelReader<GroupMessage> inbox,
         IProgress<BridgeUpdate> progress, CancellationToken cancellation)
     {
-        var history = new Queue<ModelMessage>(HistoryMessages);
         await foreach (var incoming in inbox.ReadAllAsync(cancellation))
         {
             cancellation.ThrowIfCancellationRequested();
