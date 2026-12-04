@@ -1136,22 +1136,26 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.collectStic
 if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !== false) {
   server.tool(
     'qq_send_voice',
-    '在指定会话发一条 QQ 语音。两种用法二选一：① voice 传 qq_list_voices 返回的 name（现成的语音库文件）；② text 传一句**不超过 40 字**的话，由本机离线神经 TTS 现场合成再说出来——想说库里没有的内容时用这个，比打字更有情绪。注意：① 只能发语音库里的文件或现场合成的短句，不能发任意本地路径，也不能发 URL/base64；② 受时长与频率上限约束（见 qq_list_voices 的 limits），超限会被拒绝；③ 语音是「开口说话」的强表达，别滥用，闲聊里偶尔发一条即可；重要信息/要对方核对的内容一律打字；④ 返回的 verified=true 表示已经用 get_msg 回读到这条消息的 record 段（语音确实落地了）—— 只有 verified=true 才能对用户说你发了语音；⑤ readback 只对「收到的」语音有意义，自己发的语音一般拿不到转写文本，默认关闭。',
+    '决定发语音时调用。voice 可发送 qq_list_voices 中的文件。text 可现场合成短句，performance=speak 说话，在支持演唱的群可用 sing 唱一小段原创歌词。重要或需要核对的内容用文字。时长和频率见 qq_list_voices。仅在 verified=true 时确认语音已发到 QQ。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
       voice: z.string().optional().describe('语音库里的文件名（来自 qq_list_voices 的 name，可带子目录/可省略扩展名）。与 text 二选一'),
-      text: z.string().optional().describe('要现场合成的短句（≤40 字，本机离线合成）。想说库里没有的话就用它。与 voice 二选一'),
+      text: z.string().optional().describe('实际要说的短句或要唱的原创歌词（2–40 字），与 voice 二选一'),
+      performance: z.enum(['speak', 'sing']).optional().describe('仅用于 text。默认 speak；唱原创歌词用 sing'),
       label: z.string().optional().describe('可选：写进会话记录里的说明，如「说了句晚安」'),
       verify: z.boolean().optional().describe('是否回读校验语音已落地（默认 true，建议保持开启）'),
       readback: z.boolean().optional().describe('是否额外索取 QQ 转写文本（自己发的语音通常没有，默认 false）')
     },
-    async ({ key, token, voice, text, label, verify, readback }) => {
+    async ({ key, token, voice, text, performance, label, verify, readback }) => {
       try {
         const useText = String(text ?? '').trim();
         const useVoice = String(voice ?? '').trim();
         if (!useText && !useVoice) {
           return { content: [{ type: 'text', text: '发送语音失败：voice 和 text 至少要给一个' }], isError: true };
+        }
+        if (performance && !useText) {
+          return { content: [{ type: 'text', text: 'performance 只能和 text 一起使用' }], isError: true };
         }
         if (useText && useText.length > 40) {
           return { content: [{ type: 'text', text: `发送语音失败：text 最多 40 个字（收到 ${useText.length} 个），长内容请用 qq_send_message 打字` }], isError: true };
@@ -1160,7 +1164,7 @@ if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !==
           method: 'POST',
           body: JSON.stringify({
             key,
-            ...(useText ? { text: useText } : { voice: useVoice }),
+            ...(useText ? { text: useText, performance } : { voice: useVoice }),
             label: label || '',
             verify: verify !== false,
             readback: readback === true,

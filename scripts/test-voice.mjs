@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   AUDIO_EXTS, describeAudio, formatBytes, formatDuration,
   inspectAudio, isAudioFile, listAudioFiles, parseTargetKey, resolveAudioSource
@@ -78,7 +78,7 @@ console.log('## 音频来源解析');
   const nested = resolveAudioSource('sub/nested.wav', { voiceDir, cwd: tmp });
   ok(nested?.path === path.resolve(nestedAudio), '子目录相对路径解析');
 
-  const fileUrl = resolveAudioSource(`file:///${fakeAudio.replace(/\\/g, '/')}`, { voiceDir });
+  const fileUrl = resolveAudioSource(pathToFileURL(fakeAudio).href, { voiceDir });
   ok(fileUrl.path === path.resolve(fakeAudio), 'file:// URL 解析');
 
   const missing = resolveAudioSource('nope.mp3', { voiceDir, cwd: tmp });

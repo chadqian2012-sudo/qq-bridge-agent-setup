@@ -26,6 +26,7 @@ import { abortNotice, shouldCountWakeTurn, sleepTimerSegment, appendWakeSnapshot
 import { createSlangUsage } from './slang-usage.js';
 import { safeFetchBuffer, safeFetchRawBuffer, looksLikeImageBuffer, MEDIA_FETCH_OPTIONS, MEDIA_FETCH_OPTIONS_LARGE } from './safe-fetch.js';
 import { AUDIO_EXTS, cleanupTemp, describeAudio, formatBytes, formatDuration, inspectAudio, listAudioFiles, parseTargetKey, processAudioVolume, resolveAudioProcessing, resolveAudioSource, safeJoinLibrary } from './send-voice-lib.js';
+import { REALTIME_VOICE_MODEL, renderRealtimeVoice, resolveVoiceApiKey, voiceModelFor } from './realtime-voice.js';
 import { discoverSnowLumaConnection, persistSnowLumaEndpoint, persistToken } from './snowluma-conn.js';
 import { hardenDir, manualDirCommand } from './state-acl.mjs';
 import { extractForwardIds, forwardIdFromData, sanitizeForwardId, formatForwardResponse } from './forward.js';
@@ -1678,15 +1679,15 @@ async function main() {
 
   /**
    * 出站语音的内容审计：与文本一致，凡是「疑似敏感信息 / 含会话令牌」的**文件名**
-   * 都不允许外发（语音的音频内容本身无法审计，但文件名同样会泄露路径与项目信息）。
+   * 和合成文本都在外发前检查。
    */
   function assertOutboundAuditOk(key, subject) {
     const text = String(subject ?? '');
     const hasKnownToken = [...KNOWN_AGENT_TOKENS].some((t) => t && text.includes(t));
     if (shouldAuditKey(key) && (SENSITIVE_RE.test(text) || hasKnownToken)) {
-      log(`⚠️ 语音发送被安全策略拦截 (${key})：${hasKnownToken ? '文件名含会话令牌' : '文件名疑似含敏感信息'}`);
-      appendActivity(`${key} [voice] 发送被拦截（文件名疑似敏感信息${hasKnownToken ? '/会话令牌' : ''}）`);
-      throw new Error('音频文件名疑似包含敏感信息（路径/凭据/会话令牌），已阻止发送；请重命名后再发');
+      log(`⚠️ 语音发送被安全策略拦截 (${key})`);
+      appendActivity(`${key} [voice] 发送被拦截（疑似敏感信息）`);
+      throw new Error('语音文本或文件名疑似包含敏感信息（路径/凭据/会话令牌），已阻止发送');
     }
   }
 
@@ -1828,8 +1829,7 @@ async function main() {
   /**
    * 语音发送限流：与文本发送分开计数，避免语音吃掉聊天额度（也避免聊天把语音额度耗光）。
    *
-   * 只**检查**不占额度：额度在真正发出去之后才由 voiceBudgetCommit 记账 ——
-   * 这样参数错、被审计拦截、网关失败都不会白白吃掉配额（否则连失败几次就被假 429 卡住）。
+   * 云端请求在生成前占用额度，本地音频在送往网关前占用，网关拒绝则退还。
    */
   function voiceBudgetCheck(scopeKey, cfgV) {
     const now = Date.now();
@@ -1844,11 +1844,17 @@ async function main() {
     }
   }
 
-  /** 语音真正发出后记账（顺带裁掉超过 1 小时的旧时间戳，避免数组无界增长）。 */
-  function voiceBudgetCommit(scopeKey, at = Date.now()) {
+  function claimVoiceBudget(scopeKey, limits) {
+    voiceBudgetCheck(scopeKey, limits);
+    const at = Date.now();
     const bucket = (voiceSendTimes.get(scopeKey) ?? []).filter((t) => at - t < 3600000);
     bucket.push(at);
     voiceSendTimes.set(scopeKey, bucket);
+    return () => {
+      const current = voiceSendTimes.get(scopeKey);
+      const index = current.indexOf(at);
+      if (index >= 0) current.splice(index, 1);
+    };
   }
 
   /**
@@ -1859,7 +1865,9 @@ async function main() {
    * audio 可传音量设置 { volume, normalize, loudness }：SnowLuma 的 record 段没有增益字段，
    * 所以音量必须在本地用 ffmpeg 调好再发（临时文件发完即删）。
    */
-  async function sendVoiceV2(key, filePath, { guard = false, audit = true, audio = null } = {}) {
+  async function sendVoiceV2(key, filePath, { guard = false, audit = true, audio = null, budgetKey = null } = {}) {
+    const assertSendAllowed = typeof guard === 'function' ? guard : guard ? captureSendGuard(key) : null;
+    assertSendAllowed?.();
     const vc = voiceCfg();
     // 注意：这里**不检查** vc.enabled —— 那是「AI 能不能发语音」的开关，判定放在
     // AI 路由（/api/socialV2/send-voice）与 sendVoiceForV2 里。底层只管发，
@@ -1887,16 +1895,17 @@ async function main() {
     }
     const sendPath = processed.path;
 
-    const assertSendAllowed = guard ? captureSendGuard(key) : null;
     const [kind, id] = key.split(':');
     const recordSegment = { type: 'record', data: { file: sendPath } };
     let resolveSend;
     let rejectSend;
     const sendPromise = new Promise((resolve, reject) => { resolveSend = resolve; rejectSend = reject; });
     sendChain = sendChain.then(async () => {
+      let releaseBudget;
       try {
         if (!expectedBotVerified()) throw new Error('机器人账号尚未验证或与配置不符');
         if (assertSendAllowed) assertSendAllowed();
+        if (budgetKey) releaseBudget = claimVoiceBudget(budgetKey, vc);
         // 语音条比图片大、要过一次 SILK 转码，给 60s 预算（文本/图片共用同一 sendChain，
         // 所以这条语音发完之前后面的文本会自然排队，不会插队到语音前面）。
         const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
@@ -1920,6 +1929,7 @@ async function main() {
         }
         resolveSend(body.data);
       } catch (error) {
+        releaseBudget?.();
         rejectSend(error);
       }
     });
@@ -2010,15 +2020,14 @@ async function main() {
    * AI 通道入口：解析引用 → 限流 → 发送 → 记账 → 回读校验。
    * 返回 { messageId, detail, verified, readback }。
    */
-  async function sendVoiceForV2(key, voiceRef, { label = '', verify = null, readback = false, audio = null } = {}) {
+  async function sendVoiceForV2(key, voiceRef, { label = '', verify = null, readback = false, audio = null, guard = true } = {}) {
     const vc = voiceCfg();
     if (!vc.enabled) throw new Error('语音功能已关闭（socialV2.voice.enabled=false）');
     const resolved = resolveVoicePathForV2(voiceRef);
     // 音量参数校验前置（AI 传错时给出可读错误，而不是让 ffmpeg 报奇怪的错）
     if (audio) resolveAudioProcessing({ volume: audio.volume ?? vc.defaultVolume, normalize: audio.normalize === true, loudness: audio.loudness ?? vc.loudness });
     voiceBudgetCheck(key, vc);
-    const sent = await sendVoiceV2(key, resolved.path, { guard: true, audit: true, audio });
-    voiceBudgetCommit(key);
+    const sent = await sendVoiceV2(key, resolved.path, { guard, audit: true, audio, budgetKey: key });
     recordVoiceSentV2(key, sent, label);
     log(`[voice] ${key} 已发送语音 ${path.basename(resolved.path)} (${sent.detail}, messageId=${sent.messageId ?? '?'})`);
     appendActivity(`${key} [voice] 发送语音 ${path.basename(resolved.path)} (${sent.detail})`);
@@ -2050,22 +2059,21 @@ async function main() {
 
   // ── 现场合成语音（本地神经 TTS） ──────────────────────────────────────────
   // 语音库只有固定几条，AI 想说别的就只能打字。这里让它能直接把**任意短句**说出去：
-  // 用 tools/tts-local.mjs（sherpa-onnx + 中文 VITS）离线合成，再走与库里音频完全相同的
-  // 发送/限流/审计链路。合成本地完成，不联网、不花 token。
+  // 群聊按当前聊天模型选择合成器，合成后的 WAV 和语音库共用同一个 QQ 发送入口。
   const TTS_LOCAL_SCRIPT = path.join(ROOT, 'tools', 'tts-local.mjs');
   const TTS_MAX_CHARS = 40;
 
-  function ttsModelAlias() {
-    const alias = String(cfg.socialV2?.voice?.ttsModel ?? 'fanchen-C').trim();
-    return /^[\w.\-]+$/.test(alias) ? alias : 'fanchen-C';
+  function voiceModel(key) {
+    const chatModel = sessionModels.get(state.sessions[key])?.model ?? nominalModel();
+    return voiceModelFor(key, chatModel, cfg.socialV2?.voice?.ttsModel);
   }
 
-  function runLocalTts(text, outPath, { speed = 1 } = {}) {
+  function runLocalTts(text, outPath, model, speed) {
     return new Promise((resolve) => {
       if (!fs.existsSync(TTS_LOCAL_SCRIPT)) { resolve({ ok: false, error: '缺少 tools/tts-local.mjs' }); return; }
       execFile(process.execPath, [
         TTS_LOCAL_SCRIPT,
-        '--model', ttsModelAlias(),
+        '--model', model,
         '--text', text,
         '--out', outPath,
         '--speed', String(speed)
@@ -2083,33 +2091,53 @@ async function main() {
    * 把一段文本现场合成为语音并发出。
    * @returns 与 sendVoiceForV2 同形（含 messageId / verification），额外带 synthesized 原文。
    */
-  async function sendSynthesizedVoiceV2(key, text, { dryRun = false, speed = 1, audio = null } = {}) {
+  async function sendSynthesizedVoiceV2(key, text, { dryRun = false, speed = 1, audio = null, performance = 'speak', verify, guard } = {}) {
     const vc = voiceCfg();
     if (!vc.enabled) throw new Error('语音功能已关闭（socialV2.voice.enabled=false）');
     const raw = String(text ?? '').trim();
     if (raw.length < 2) throw new Error('要合成的文本太短（至少 2 个字）');
     if (raw.length > TTS_MAX_CHARS) throw new Error(`要合成的文本最多 ${TTS_MAX_CHARS} 个字，收到 ${raw.length} 个；长内容请打字`);
+    if (!['speak', 'sing'].includes(performance)) throw new Error('performance 仅支持 speak 或 sing');
+    const model = voiceModel(key);
+    const realtime = model === REALTIME_VOICE_MODEL;
+    if (performance === 'sing' && !realtime) throw new Error('当前会话的语音模型不支持唱歌');
+    assertOutboundAuditOk(key, raw);
+    guard();
     voiceBudgetCheck(key, vc);
     const dir = mediaTempDir();
     fs.mkdirSync(dir, { recursive: true });
-    const outPath = path.join(dir, `tts-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.wav`);
+    const tempDir = fs.mkdtempSync(path.join(dir, 'tts-'));
+    const outPath = path.join(tempDir, 'voice.wav');
     try {
-      const synth = await runLocalTts(raw, outPath, { speed });
-      if (!synth.ok || !fs.existsSync(outPath)) throw new Error(`合成失败：${synth.error ?? '未知'}`);
+      const started = Date.now();
+      if (realtime) {
+        const apiKey = await resolveVoiceApiKey(readJsonSafe(path.join(STATE_DIR, 'install.json'), null));
+        guard();
+        // A preview or failed cloud request can still cost money. Claim its slot before opening the socket.
+        claimVoiceBudget(key, vc);
+        const wav = await renderRealtimeVoice(raw, performance, apiKey, vc);
+        guard();
+        fs.writeFileSync(outPath, wav, { flag: 'wx', mode: 0o600 });
+      } else {
+        const synth = await runLocalTts(raw, outPath, model, speed);
+        if (!synth.ok || !fs.existsSync(outPath)) throw new Error(`合成失败：${synth.error ?? '未知'}`);
+      }
+      const synthMs = Date.now() - started;
       if (dryRun === true) {
         const probe = await inspectAudio(outPath, { maxBytes: vc.maxBytes, maxSeconds: vc.maxSeconds });
         if (!probe.ok) throw new Error(probe.error);
-        return { dryRun: true, key, text: raw, detail: describeAudio(probe), synthMs: synth.totalMs };
+        return { dryRun: true, key, text: raw, model, performance, detail: describeAudio(probe), synthMs };
       }
-      const sent = await sendVoiceV2(key, outPath, { guard: true, audit: true, audio });
-      voiceBudgetCommit(key);
+      const sent = await sendVoiceV2(key, outPath, { guard, audit: true, audio, budgetKey: realtime ? null : key });
       recordVoiceSentV2(key, sent, `现场合成「${raw.slice(0, 16)}${raw.length > 16 ? '…' : ''}」`);
-      log(`[voice] ${key} 现场合成并发送语音：${raw.slice(0, 30)}（${sent.detail}，合成 ${synth.totalMs ?? '?'}ms）`);
+      log(`[voice] ${key} 现场合成并发送语音（${model}，${sent.detail}，合成 ${synthMs}ms）`);
       appendActivity(`${key} [voice] 现场合成语音「${raw.slice(0, 24)}」(${sent.detail})`);
-      const verification = vc.autoReadback ? await verifyVoiceMessageSent(sent.messageId) : null;
-      return { ...sent, key, text: raw, synthesized: true, synthMs: synth.totalMs, verification };
+      const wantVerify = verify === true || (verify !== false && vc.autoReadback);
+      const verification = wantVerify ? await verifyVoiceMessageSent(sent.messageId) : null;
+      return { ...sent, key, text: raw, model, performance, synthesized: true, synthMs, verification, verified: verification?.confirmed === true };
     } finally {
       try { fs.unlinkSync(outPath); } catch {}
+      try { fs.rmdirSync(tempDir); } catch {}
     }
   }
 
@@ -3251,6 +3279,18 @@ async function main() {
       const st = socialV2.conversations.get(canonical ?? key);
       return !!st && !!st.agentToken && tokenEq(token, st.agentToken);
     };
+
+    function captureVoiceGuard(key, token) {
+      const checkSession = captureSendGuard(key);
+      return () => {
+        checkSession();
+        if (socialV2.paused || currentMode !== 'reserved2' || cfg.socialV2?.enabled === false ||
+            !voiceCfg().enabled || !v2ToolEnabled('sendVoice') ||
+            shouldBlockSilentReply(key) || !agentTokenOk(key, token)) {
+          throw new Error('当前会话已停止或不允许发送语音');
+        }
+      };
+    }
     /**
      * 令牌是否匹配**任意**一个活跃二代会话。
      *
@@ -4847,7 +4887,7 @@ async function main() {
               total: voiceLibrary().length,
               names: voiceLibrary().slice(0, 12).map((v) => v.name),
               maxSeconds: voiceCfg().maxSeconds,
-              hint: '可用 qq_list_voices 查看语音库，再用 qq_send_voice 把其中一个当语音发出去'
+              hint: 'qq_send_voice 可发送库内音频或现场合成短句，支持的演唱方式见当前会话提示'
             }
           });
           return;
@@ -5789,11 +5829,11 @@ async function main() {
             limits: { maxSeconds: voice.maxSeconds, maxBytes: voice.maxBytes, maxPerMinute: voice.maxPerMinute, maxPerHour: voice.maxPerHour }
           };
           if (body.dryRun === true) { sendJson({ ok: true, dryRun: true, ...preview }); return; }
-          const now = Date.now();
           try {
             voiceBudgetCheck('operator:cli', voice);
             const sent = await sendVoiceV2(key, resolved.path, {
               guard: false,
+              budgetKey: 'operator:cli',
               audit: true,
               audio: {
                 volume: body.volume ?? voice.defaultVolume,
@@ -5801,7 +5841,6 @@ async function main() {
                 loudness: body.loudness ?? voice.loudness
               }
             });
-            voiceBudgetCommit('operator:cli', now);
             log(`[voice] (操作者) ${key} 已发送语音 ${path.basename(resolved.path)} (${sent.detail}${sent.audioMode === 'original' ? '' : '，' + sent.audioProcessing}, messageId=${sent.messageId ?? '?'})`);
             appendActivity(`${key} [voice] (操作者) 发送语音 ${path.basename(resolved.path)} (${sent.detail})`);
             // CLI 默认要落地校验（--verify 之外也能给出可信证据）；readback 仅在做"收到的语音"实验时用。
@@ -5848,6 +5887,7 @@ async function main() {
           const key = String(body.key ?? body.target ?? '').trim();
           const voice = voiceCfg();
           if (!voice.enabled) { sendJson({ ok: false, error: '语音功能已关闭' }, 403); return; }
+          if (socialV2.paused) { sendJson({ ok: false, error: '二代 AI 已暂停' }, 403); return; }
           if (!key) { sendJson({ ok: false, error: 'key 不能为空（格式 group:群号 或 private:QQ号）' }, 400); return; }
           if (currentMode !== 'reserved2') { sendJson({ ok: false, error: '该接口仅 reserved2 模式可用' }, 403); return; }
           if (!token) { sendJson({ ok: false, error: 'reserved2 模式发送必须携带 agent token' }, 403); return; }
@@ -5863,10 +5903,13 @@ async function main() {
             sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403);
             return;
           }
-          // 现场合成分支：给了 text 就不走语音库，直接本地 TTS 合成再发（同一套限流/审计/落地校验）。
+          if (body.performance != null && !String(body.text ?? '').trim()) {
+            sendJson({ ok: false, error: 'performance 只能和 text 一起使用' }, 400); return;
+          }
           if (body.text != null && String(body.text).trim()) {
             try {
               const out = await sendSynthesizedVoiceV2(key, body.text, {
+                performance: body.performance, verify: body.verify, guard: captureVoiceGuard(key, token),
                 dryRun: body.dryRun === true,
                 speed: Number(body.speed) > 0 ? Number(body.speed) : 1,
                 audio: body.audio ?? null
@@ -5894,6 +5937,7 @@ async function main() {
               return;
             }
             const sent = await sendVoiceForV2(key, body.voice ?? body.file, {
+              guard: captureVoiceGuard(key, token),
               label: body.label ? String(body.label).slice(0, 100) : '',
               verify: body.verify,
               readback: body.readback === true,
@@ -5915,7 +5959,6 @@ async function main() {
               warnings: sent.warnings
             });
           } catch (error) {
-            // 额度只在真正发出后才记账（voiceBudgetCommit），所以失败路径无需回滚。
             sendJson({ ok: false, error: error?.message ?? String(error) }, 500);
           }
           return;
@@ -6111,8 +6154,8 @@ async function main() {
               // ⚠️ 提示语里也不能出现绝对路径：AI 通道下同样要脱敏（dir 字段已经抑制了，
               // 但这里的模板字符串曾无条件插值 voice.dir —— 等于从旁边的字段又漏出去一次）。
               hint: items.length
-                ? '用 qq_send_voice 传 name 即可把其中一个当语音发出去'
-                : (agentCall ? '语音库为空：请让管理员先把音频放进语音库' : `语音库为空：把音频文件放进 ${voice.dir} 后重试`)
+                ? '用 qq_send_voice 的 voice 传文件名，或用 text 现场合成短句'
+                : (agentCall ? '语音库为空；可用 qq_send_voice 的 text 现场合成短句' : `语音库为空：把音频文件放进 ${voice.dir} 后重试`)
             });
           } catch (error) {
             sendJson({ ok: false, error: `读取语音库失败：${error?.message ?? error}` }, 500);
@@ -10915,7 +10958,7 @@ async function main() {
         lines.push(`service: until=${new Date(win.until).toLocaleString('zh-CN')} ${win.expired ? '（已到期 → 不再服务）' : `剩余 ${formatRemaining(win.leftMs)}`} 白名单=${inAllow ? '在' : '不在'}${inAllow && win.expired ? '（会被时限挡下）' : ''}`);
       }
     }
-    lines.push(`voice: enabled=${onOff(vc.enabled === true)} perHour=${vc.maxPerHour ?? '?'} perMinute=${vc.maxPerMinute ?? '?'} ttsModel=${vc.ttsModel ?? 'fanchen-C'} transcribe=${onOff(vc.transcribe === true)} sttLang=${vc.sttLanguage ?? 'auto'} allowAbsPath=${vc.allowAbsolutePath === true}`);
+    lines.push(`voice: enabled=${onOff(vc.enabled === true)} perHour=${vc.maxPerHour ?? '?'} perMinute=${vc.maxPerMinute ?? '?'} ttsModel=${voiceModel(key)} transcribe=${onOff(vc.transcribe === true)} sttLang=${vc.sttLanguage ?? 'auto'} allowAbsPath=${vc.allowAbsolutePath === true}`);
     lines.push(`media: getImages=${onOff(tools.getImages !== false)} getVideo=${onOff(tools.getVideo !== false)} getVoice=${onOff(tools.getVoice !== false)} maxImageBytes=${mediaMaxBytesV2()} maxVideoBytes=${videoMaxBytesV2()} frameCount=${MEDIA_FRAME_COUNT}`);
     lines.push(`stickers: enabled=${onOff(stickerEnabled())} library=${Array.isArray(stickerEntries) ? stickerEntries.length : 0}`);
     lines.push(`memory: topics=${(st.activeTopics ?? []).length} impressions=${Object.keys(st.memberImpressions ?? {}).length} thoughts=${(st.pendingThoughts ?? []).length}`);
@@ -11151,7 +11194,7 @@ async function main() {
       } catch { return []; }
     })();
     const voiceLine = (cfg.socialV2?.voice?.enabled === true && cfg.socialV2?.tools?.sendVoice !== false)
-    ? `【语音·已开启】语音库现成 ${voiceNames.length} 条：${voiceNames.join('、')}（直接用 qq_send_voice 传 voice=上面某个名字即可，不用先查；发完 verified=true 才算真发出去）。音色是自然的神经网络音色。\n【什么时候该用·场景对号入座】别人打招呼/早安 → '早啊'、'来啦'；道晚安 → '晚安'、'我先睡了'；夸你/给了好东西 → '好耶'、'太强了'、'牛'；吐槽你/离谱场面 → '离谱'、'难绷'、'服了'、'好家伙'；心情 → '困了'、'饿了'、'在摸鱼'；要走 → '我先撤了'；安慰人 → '没事'、'别急'。**判断标准：你要发的是"纯情绪的一句话"（≤15 字、没有新信息）→ 优先用语音，比打字更像人**；只是"聊天里的一条普通回复"→ 打字。\n【硬约束】**重要信息 / 正经事 / 需要对方记住或核对的内容一律打字**；别连着发、别当主力、也别用它替代正常回话；严肃或敏感话题里不要用；同一个群一小时内最多 3 条，也别每轮都发。库里没有合适的**别急着放弃**：给 qq_send_voice 传 text=（一句不超过 40 字的话），本机会用离线神经 TTS 按你的音色现场合成再说出来。但别硬发，也不要假装发了语音。\n\n`
+    ? `【语音·已开启】语音库现成 ${voiceNames.length} 条：${voiceNames.join('、')}（直接用 qq_send_voice 传 voice=上面某个名字即可，不用先查；发完 verified=true 才算真发出去）。音色是自然的神经网络音色。\n【什么时候该用·场景对号入座】别人打招呼/早安 → '早啊'、'来啦'；道晚安 → '晚安'、'我先睡了'；夸你/给了好东西 → '好耶'、'太强了'、'牛'；吐槽你/离谱场面 → '离谱'、'难绷'、'服了'、'好家伙'；心情 → '困了'、'饿了'、'在摸鱼'；要走 → '我先撤了'；安慰人 → '没事'、'别急'。**判断标准：你要发的是"纯情绪的一句话"（≤15 字、没有新信息）→ 优先用语音，比打字更像人**；只是"聊天里的一条普通回复"→ 打字。\n【硬约束】**重要信息 / 正经事 / 需要对方记住或核对的内容一律打字**；别连着发、别当主力、也别用它替代正常回话；严肃或敏感话题里不要用；同一个群一小时内最多 3 条，也别每轮都发。群友请你“说句话”或“唱歌”时，先判断要不要发语音。决定开口时用 qq_send_voice 的 text 传实际要说的短句（2–40 字）。${voiceModel(key) === REALTIME_VOICE_MODEL ? '唱歌时用 performance=sing，再传一小段原创歌词；说话用 speak。' : '当前会话仅支持合成说话。'}\n\n`
       : '';
     const preSleepMs = Math.max(0, Number(cfg.socialV2?.wake?.preSleepWaitMs) || 300000);
     const proactiveLine = '【参与分寸】被直接询问时认真回应；普通闲聊按当前唤醒策略判断，没有合适内容时安静潜水。\n\n';
@@ -11200,7 +11243,7 @@ async function main() {
     // 而 suggestQuietMsV2 在活跃群（15 秒内 ≥3 条）或消息看着没说完时会给出 **12 秒**，
     // 被 @ 了还要先干等 12 秒，体感就是"反应慢半拍"。
     const directedLine = '【别等，直接回】对方在等你：**不要等静默窗口、不要先调用 qq_wait_for_messages**，看完未读消息就直接回。\n\n';
-    const baseDirected = roleLine + tokenLine + antiAiLine + proactiveLine + stickerLine + directedLine + formatLine + adminLine + statusLine + wakeLine + memoryLine + participationLine + preSleepLine;
+    const baseDirected = roleLine + tokenLine + antiAiLine + proactiveLine + stickerLine + voiceLine + directedLine + formatLine + adminLine + statusLine + wakeLine + memoryLine + participationLine + preSleepLine;
     if (reason === 'bootstrap') {
       return `${base}【引导唤醒】你已接入 QQ 会话 ${key}。\n当前是二代仿真模式：你的文本输出不会自动发送到 QQ，所有发言必须通过工具完成。\n请先调用 qq_get_prompt 查看角色、推荐值、可用工具和状态；有待回应的消息先按首回复节奏处理，最后才用 qq_set_wake_config 设置你希望如何被唤醒。`;
     }
