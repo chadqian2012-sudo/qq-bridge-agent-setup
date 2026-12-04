@@ -12,7 +12,10 @@ internal sealed class MainForm : Form
     private static readonly Color Red = Color.FromArgb(162, 49, 45);
 
     private readonly ComboBox provider = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly TextBox model = Input("服务商的模型名称");
+    private readonly ComboBox model = Selection();
+    private readonly ComboBox effort = Selection();
+    private readonly ComboBox speed = Selection();
+    private readonly CheckBox webSearch = new() { Text = "允许联网搜索", AutoSize = true, Checked = true };
     private readonly TextBox apiAddress = Input("");
     private readonly TextBox apiKey = Input("粘贴对应服务商的密钥", secret: true);
     private readonly CheckBox useProxy = new() { Text = "使用系统代理", AutoSize = true };
@@ -23,11 +26,14 @@ internal sealed class MainForm : Form
     private readonly TextBox botId = Input("SnowLuma 登录的机器人账号");
     private readonly TextBox groupId = Input("只开放这个 QQ 群");
     private readonly Button testModel = ButtonFor("测试模型", 118);
+    private readonly Button loadModels = ButtonFor("获取模型", 118);
     private readonly Button testGateway = ButtonFor("测试网关", 118);
     private readonly Button import = ButtonFor("导入 OneBot 配置", 158);
     private readonly Button start = ButtonFor("开启群聊", 122, primary: true);
     private readonly Button stop = ButtonFor("停止", 80);
     private readonly Label modelState = Status("未填密钥");
+    private readonly Label keyPreview = Caption("密钥仅在本次运行中使用。");
+    private readonly Label speedCaption;
     private readonly Label gatewayState = Status("待验证");
     private readonly Label runningState = Title("群聊已停止", 12);
     private readonly Label replyCount = Caption("已回复 0 条");
@@ -67,18 +73,23 @@ internal sealed class MainForm : Form
         stop.Enabled = false;
         activity.ForeColor = Ink;
 
+        speedCaption = Caption("响应速度");
         BuildLayout();
-        editable = [provider, model, apiKey, useProxy, httpAddress, wsAddress,
-            httpToken, wsToken, botId, groupId, import, testModel, testGateway, start];
+        editable = [provider, model, effort, speed, webSearch, apiKey, useProxy, httpAddress, wsAddress,
+            httpToken, wsToken, botId, groupId, import, loadModels, testModel, testGateway, start];
         provider.SelectedIndexChanged += (_, _) => SelectProvider();
+        model.SelectedIndexChanged += (_, _) => SelectModel();
+        effort.SelectedIndexChanged += (_, _) => ClearModelCheck();
+        speed.SelectedIndexChanged += (_, _) => ClearModelCheck();
+        webSearch.CheckedChanged += (_, _) => ClearModelCheck();
         provider.SelectedIndex = 0;
-        model.TextChanged += (_, _) => ClearModelCheck();
-        apiKey.TextChanged += (_, _) => ClearModelCheck();
+        apiKey.TextChanged += (_, _) => InvalidateModels();
         useProxy.CheckedChanged += (_, _) => ClearModelCheck();
         foreach (var entry in new[] { httpAddress, wsAddress, httpToken, wsToken, botId, groupId })
             entry.TextChanged += (_, _) => Mark(gatewayState, "待验证", Muted);
 
         import.Click += (_, _) => ImportGateway();
+        loadModels.Click += async (_, _) => await LoadModelsAsync();
         testGateway.Click += async (_, _) => await TestGatewayAsync();
         testModel.Click += async (_, _) => await TestModelAsync();
         start.Click += async (_, _) => await StartChatAsync();
@@ -154,25 +165,38 @@ internal sealed class MainForm : Form
 
     private Control BuildModelCard()
     {
-        var card = Card();
+        var card = Card(10);
         AddHeading(card, Title("模型服务", 14), modelState);
         AddField(card, 1, "服务商", provider);
-        AddField(card, 2, "模型名称", model);
-        AddField(card, 3, "API 地址", apiAddress);
-        AddField(card, 4, "API 密钥", apiKey);
-        var hint = Caption("密钥仅在本次运行中使用，退出后需重新输入。");
-        card.Controls.Add(hint, 0, 5);
-        card.SetColumnSpan(hint, 2);
-        var testHint = Caption("测试仅向模型接口发送固定文字。");
-        card.Controls.Add(testHint, 0, 6);
-        card.SetColumnSpan(testHint, 2);
-        AddCardActions(card, useProxy, testModel);
+        AddField(card, 2, "API 地址", apiAddress);
+        AddField(card, 3, "API 密钥", apiKey);
+        var picker = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 1 };
+        picker.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        picker.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        model.AccessibleName = "模型名称";
+        model.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        model.Margin = new Padding(0, 2, 8, 2);
+        picker.Controls.Add(model, 0, 0);
+        picker.Controls.Add(loadModels, 1, 0);
+        AddField(card, 4, "模型列表", picker);
+        AddField(card, 5, "思考强度", effort);
+        AddField(card, 6, speedCaption, speed);
+        var switches = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = Padding.Empty };
+        webSearch.Margin = new Padding(0, 4, 13, 4);
+        useProxy.Margin = new Padding(0, 4, 0, 4);
+        switches.Controls.Add(webSearch);
+        switches.Controls.Add(useProxy);
+        card.Controls.Add(switches, 0, 7);
+        card.SetColumnSpan(switches, 2);
+        card.Controls.Add(keyPreview, 0, 8);
+        card.SetColumnSpan(keyPreview, 2);
+        AddCardActions(card, Caption("测试使用固定文字"), testModel);
         return card;
     }
 
     private Control BuildGatewayCard()
     {
-        var card = Card();
+        var card = Card(8);
         AddHeading(card, Title("SnowLuma 网关", 14), import);
         AddField(card, 1, "HTTP 地址", httpAddress);
         AddField(card, 2, "HTTP 令牌", httpToken);
@@ -184,12 +208,12 @@ internal sealed class MainForm : Form
         return card;
     }
 
-    private static TableLayoutPanel Card()
+    private static TableLayoutPanel Card(int rows)
     {
         var card = new TableLayoutPanel
         {
             BackColor = Color.White, Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(15, 10, 15, 8),
-            Margin = Padding.Empty, RowCount = 8, ColumnCount = 2
+            Margin = Padding.Empty, RowCount = rows, ColumnCount = 2
         };
         card.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -212,11 +236,14 @@ internal sealed class MainForm : Form
         card.SetColumnSpan(heading, 2);
     }
 
-    private static void AddField(TableLayoutPanel card, int row, string name, Control value)
+    private static void AddField(TableLayoutPanel card, int row, string name, Control value) =>
+        AddField(card, row, Caption(name), value);
+
+    private static void AddField(TableLayoutPanel card, int row, Label label, Control value)
     {
-        card.Controls.Add(Caption(name), 0, row);
+        card.Controls.Add(label, 0, row);
         value.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        value.AccessibleName = name;
+        value.AccessibleName = label.Text;
         value.Margin = new Padding(8, 4, 0, 4);
         card.Controls.Add(value, 1, row);
     }
@@ -232,7 +259,7 @@ internal sealed class MainForm : Form
         label.Anchor = AnchorStyles.Left;
         actions.Controls.Add(label, 0, 0);
         actions.Controls.Add(button, 1, 0);
-        card.Controls.Add(actions, 0, 7);
+        card.Controls.Add(actions, 0, card.RowCount - 1);
         card.SetColumnSpan(actions, 2);
     }
 
@@ -241,21 +268,88 @@ internal sealed class MainForm : Form
     private void SelectProvider()
     {
         var profile = ModelProfile.For(ChosenProvider);
-        model.Text = profile.DefaultModel;
         apiAddress.Text = profile.Endpoint.AbsoluteUri;
         apiKey.Clear();
+        speedCaption.Visible = speed.Visible = ChosenProvider == ModelProvider.OpenAI;
+        InvalidateModels();
+    }
+
+    private void InvalidateModels()
+    {
+        model.Items.Clear();
+        effort.Items.Clear();
+        speed.Items.Clear();
+        var key = apiKey.Text.Trim();
+        keyPreview.Text = key.Length switch
+        {
+            0 => "密钥仅在本次运行中使用。",
+            <= 9 => "已输入 ••••••••",
+            _ => $"已输入 {key[..5]}••••••••{key[^4..]}"
+        };
+        UpdateModelControls();
         ClearModelCheck();
     }
 
-    private void ClearModelCheck() => Mark(modelState, apiKey.TextLength == 0 ? "未填密钥" : "待验证", Muted);
+    private void UpdateModelControls()
+    {
+        var enabled = operation is null && model.Items.Count > 0;
+        model.Enabled = effort.Enabled = enabled;
+        speed.Enabled = enabled && speed.Items.Count > 1;
+    }
+
+    private void SelectModel()
+    {
+        if (model.SelectedItem is not ModelOption option)
+            return;
+        effort.Items.Clear();
+        effort.Items.AddRange(option.Efforts.Select(value => new SettingChoice(value, EffortLabel(value))).ToArray());
+        effort.SelectedIndex = 0;
+        speed.Items.Clear();
+        speed.Items.AddRange(option.Tiers.Select(value => new SettingChoice(value, ModelProfile.TierLabel(value))).ToArray());
+        if (speed.Items.Count > 0) speed.SelectedIndex = 0;
+        UpdateModelControls();
+        ClearModelCheck();
+    }
+
+    private static string EffortLabel(string value) => value switch
+    {
+        "none" => "关闭",
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "很高",
+        "max" => "最高",
+        _ => value
+    };
+
+    private void ClearModelCheck() => Mark(modelState,
+        apiKey.TextLength == 0 ? "未填密钥" : model.Items.Count == 0 ? "请获取模型" : "可测试", Muted);
 
     private ModelSettings ReadModel()
     {
-        var name = model.Text.Trim();
-        if (name.Length == 0 || name.Any(char.IsWhiteSpace))
-            throw new UserError("请填写有效的模型名称。");
-        return new(ChosenProvider, name, RequiredToken(apiKey.Text, "模型 API 密钥"), useProxy.Checked);
+        var key = RequiredToken(apiKey.Text, "模型 API 密钥");
+        if (model.SelectedItem is not ModelOption selected || effort.SelectedItem is not SettingChoice thinking)
+            throw new UserError("请先点击「获取模型」，再选择模型和思考强度。");
+        return new(ChosenProvider, selected.Id, key, useProxy.Checked,
+            thinking.Value, (speed.SelectedItem as SettingChoice)?.Value ?? "", webSearch.Checked);
     }
+
+    private Task LoadModelsAsync() => RunOperationAsync("正在获取可用模型", async cancellation =>
+    {
+        var key = RequiredToken(apiKey.Text, "模型 API 密钥");
+        var previous = (model.SelectedItem as ModelOption)?.Id;
+        model.Items.Clear();
+        effort.Items.Clear();
+        speed.Items.Clear();
+        Mark(modelState, "获取中", Blue);
+        var results = await ModelClient.Create(useProxy.Checked).ListModelsAsync(ChosenProvider, key, cancellation);
+        if (results.Length == 0)
+            throw new UserError("当前密钥返回的列表中没有此 Demo 已适配的文字模型。");
+        model.Items.AddRange(results);
+        var index = Array.FindIndex(results, option => option.Id == previous);
+        model.SelectedIndex = Math.Max(0, index);
+        Log($"已取得 {results.Length} 个可用于群聊的模型。");
+    }, () => Mark(modelState, "获取失败", Red));
 
     private GatewaySettings ReadGateway(bool needsGroup)
     {
@@ -325,9 +419,14 @@ internal sealed class MainForm : Form
         var settings = ReadModel();
         Mark(modelState, "检测中", Blue);
         var elapsed = Stopwatch.StartNew();
-        await ModelClient.Create(settings).CompleteAsync(settings, [new("user", "请只回复两个字：收到")], cancellation);
+        var result = await ModelClient.Create(settings.UseSystemProxy).CompleteAsync(
+            settings, [new("user", "请只回复两个字：收到")], cancellation);
         Mark(modelState, "模型已响应", Green);
-        Log($"{ModelProfile.For(settings.Provider).Name} 已返回文字（{elapsed.Elapsed.TotalSeconds:F1} 秒）。");
+        var tier = ModelProfile.TierLabel(result.ServiceTier);
+        var reportedModel = result.Model.Length > 0 ? result.Model : "API 未回报模型名";
+        var speedResult = tier.Length > 0 ? $"，实际速度 {tier}" : "";
+        var thinkingUsage = result.ReasoningTokens is long tokens ? $"，思考用量 {tokens} token" : "";
+        Log($"{reportedModel} 已返回文字（请求强度 {EffortLabel(settings.Effort)}{thinkingUsage}{speedResult}，{elapsed.Elapsed.TotalSeconds:F1} 秒）。");
     }, () => Mark(modelState, apiKey.TextLength == 0 ? "未填密钥" : "检测失败", Red));
 
     private Task TestGatewayAsync() => RunOperationAsync("正在检测网关", async cancellation =>
@@ -360,7 +459,7 @@ internal sealed class MainForm : Form
             }
             Log(update.Detail);
         });
-        await new GroupBridge(gatewaySettings, modelSettings, ModelClient.Create(modelSettings))
+        await new GroupBridge(gatewaySettings, modelSettings, ModelClient.Create(modelSettings.UseSystemProxy))
             .RunAsync(progress, cancellation);
     }, () =>
     {
@@ -386,6 +485,7 @@ internal sealed class MainForm : Form
         catch (OperationCanceledException) when (source.IsCancellationRequested)
         {
             if (modelState.Text == "检测中") ClearModelCheck();
+            if (modelState.Text == "获取中") ClearModelCheck();
             if (gatewayState.Text == "检测中") Mark(gatewayState, "待验证", Muted);
             Log("本次操作已停止。");
         }
@@ -406,6 +506,7 @@ internal sealed class MainForm : Form
             runningState.Text = "群聊已停止";
             foreach (var control in editable)
                 control.Enabled = true;
+            UpdateModelControls();
             if (closing)
                 BeginInvoke(Close);
         }
@@ -441,6 +542,13 @@ internal sealed class MainForm : Form
         PlaceholderText = placeholder, UseSystemPasswordChar = secret, MaxLength = secret ? 1024 : 256,
         BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(1, 2, 1, 2)
     };
+
+    private static ComboBox Selection() => new() { DropDownStyle = ComboBoxStyle.DropDownList };
+
+    private sealed record SettingChoice(string Value, string Label)
+    {
+        public override string ToString() => Label;
+    }
 
     private static Button ButtonFor(string text, int width, bool primary = false)
     {
