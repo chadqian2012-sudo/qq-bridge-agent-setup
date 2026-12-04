@@ -37,6 +37,8 @@ internal sealed class ImportedGateway(Uri http, string httpToken, Uri ws, string
 
 internal sealed record GroupMessage(long Id, string Text);
 
+internal sealed class GatewayUnavailable(string message) : UserError(message);
+
 internal sealed partial class OneBotGateway(GatewaySettings settings)
 {
     private const int MaximumEventBytes = 512 * 1024;
@@ -107,6 +109,7 @@ internal sealed partial class OneBotGateway(GatewaySettings settings)
 
         var socket = new ClientWebSocket();
         socket.Options.SetRequestHeader("Authorization", "Bearer " + settings.WebSocketToken);
+        socket.Options.CollectHttpResponseDetails = true;
         socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
         socket.Options.KeepAliveTimeout = TimeSpan.FromSeconds(15);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -119,7 +122,7 @@ internal sealed partial class OneBotGateway(GatewaySettings settings)
             while (true)
             {
                 using var frame = await ReceiveAsync(socket, deadline.Token)
-                    ?? throw new UserError("WebSocket 在确认 QQ 账号前关闭。");
+                    ?? throw new GatewayUnavailable("WebSocket 在确认 QQ 账号前断开。");
                 if (frame.RootElement.String("echo") != "demo-login")
                     continue;
 
@@ -132,12 +135,18 @@ internal sealed partial class OneBotGateway(GatewaySettings settings)
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
             socket.Dispose();
-            throw new UserError("WebSocket 账号检查超时。请核对地址、令牌和正向 Universal 模式。");
+            throw new GatewayUnavailable("WebSocket 账号检查超时。请核对地址、令牌和正向 Universal 模式。");
         }
         catch (WebSocketException)
         {
+            var status = (int)socket.HttpStatusCode;
             socket.Dispose();
-            throw new UserError("无法连接 SnowLuma WebSocket，请核对地址、令牌和服务状态。");
+            cancellation.ThrowIfCancellationRequested();
+            if (status is 401 or 403)
+                throw new UserError("SnowLuma WebSocket 鉴权失败，请核对 WebSocket 令牌。");
+            if (status is 0 or 101 or 408 or 429 or >= 500)
+                throw new GatewayUnavailable("暂时无法连接 SnowLuma WebSocket。");
+            throw new UserError($"SnowLuma WebSocket 握手返回 {status}，请核对地址及正向 WebSocket 服务。");
         }
         catch
         {
@@ -176,6 +185,10 @@ internal sealed partial class OneBotGateway(GatewaySettings settings)
             using var response = await LocalClient.SendAsync(request, deadline.Token);
             if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
                 throw new UserError("SnowLuma HTTP 鉴权失败，请核对 HTTP 令牌。");
+            if ((int)response.StatusCode is 408 or 429 or >= 500)
+                throw new GatewayUnavailable(action == "send_group_msg"
+                    ? "SnowLuma 未确认发送结果。"
+                    : $"SnowLuma HTTP 暂时不可用（{(int)response.StatusCode}）。");
             if (!response.IsSuccessStatusCode)
                 throw new UserError($"SnowLuma HTTP 返回 {(int)response.StatusCode}，请核对 HTTP 地址和路径。");
 
@@ -184,13 +197,16 @@ internal sealed partial class OneBotGateway(GatewaySettings settings)
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            throw new UserError(action == "send_group_msg"
+            throw new GatewayUnavailable(action == "send_group_msg"
                 ? "等待 SnowLuma 发信回执超时，发送结果未知。"
                 : "SnowLuma HTTP 请求超时，请检查网关和 QQ 登录。");
         }
         catch (HttpRequestException)
         {
-            throw new UserError("无法连接 SnowLuma HTTP，请检查地址和服务状态。");
+            cancellation.ThrowIfCancellationRequested();
+            throw new GatewayUnavailable(action == "send_group_msg"
+                ? "SnowLuma 发信连接中断，发送结果未知。"
+                : "暂时无法连接 SnowLuma HTTP，请检查地址和服务状态。");
         }
         catch (JsonException)
         {

@@ -48,6 +48,7 @@ internal sealed class MainForm : Form
     };
 
     private readonly Control[] editable;
+    private readonly string watchdogMarker = Environment.ProcessPath + ".watch";
     private CancellationTokenSource? operation;
     private bool closing;
     private int replies;
@@ -97,6 +98,7 @@ internal sealed class MainForm : Form
         FormClosing += HandleClosing;
         ActiveControl = provider;
         Log("群聊已关闭。可先测试模型和 SnowLuma 连接。");
+        SetWatchdogMarker(false);
     }
 
     private void BuildLayout()
@@ -451,7 +453,10 @@ internal sealed class MainForm : Form
                 return;
 
             runningState.Text = update.State;
-            Mark(gatewayState, "已验证", Green);
+            if (update.State == "等待网关恢复")
+                Mark(gatewayState, "等待重连", Muted);
+            else
+                Mark(gatewayState, "已验证", Green);
             if (update.ReplySent)
             {
                 Mark(modelState, "模型已响应", Green);
@@ -459,11 +464,16 @@ internal sealed class MainForm : Form
             }
             Log(update.Detail);
         });
-        await new GroupBridge(gatewaySettings, modelSettings, ModelClient.Create(modelSettings.UseSystemProxy))
-            .RunAsync(progress, cancellation);
+        SetWatchdogMarker(true);
+        try
+        {
+            await new GroupBridge(gatewaySettings, modelSettings, ModelClient.Create(modelSettings.UseSystemProxy))
+                .RunAsync(progress, cancellation);
+        }
+        finally { SetWatchdogMarker(false); }
     }, () =>
     {
-        if (gatewayState.Text is "检测中" or "已验证")
+        if (gatewayState.Text is "检测中" or "已验证" or "等待重连")
             Mark(gatewayState, "待验证", Muted);
     });
 
@@ -486,7 +496,7 @@ internal sealed class MainForm : Form
         {
             if (modelState.Text == "检测中") ClearModelCheck();
             if (modelState.Text == "获取中") ClearModelCheck();
-            if (gatewayState.Text == "检测中") Mark(gatewayState, "待验证", Muted);
+            if (gatewayState.Text is "检测中" or "等待重连") Mark(gatewayState, "待验证", Muted);
             Log("本次操作已停止。");
         }
         catch (UserError error)
@@ -525,7 +535,23 @@ internal sealed class MainForm : Form
     {
         stop.Enabled = false;
         runningState.Text = "正在停止";
+        SetWatchdogMarker(false);
         operation?.Cancel();
+    }
+
+    private void SetWatchdogMarker(bool active)
+    {
+        try
+        {
+            if (active)
+                File.WriteAllText(watchdogMarker, "");
+            else
+                File.Delete(watchdogMarker);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Log(active ? "当前目录无法登记看门狗保护。" : "当前目录无法清除看门狗登记。");
+        }
     }
 
     private void Log(string message)
