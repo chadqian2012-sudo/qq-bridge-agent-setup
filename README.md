@@ -2,6 +2,8 @@
 
 Windows deployment of [QQ Bridge](https://github.com/Derpyu520/qq-bridge), its three MCP servers and local watchdog/schedule. This repository contains a modified copy of QQ Bridge; its original copyright and MIT license are retained in LICENSE. SnowLuma and DeepSeek Harness (DSH) are separate prerequisites; they are neither included nor installed by this repository.
 
+For a standalone Windows text-chat trial that calls OpenAI or DeepSeek directly, see the [Direct API desktop demo](demo/README.md).
+
 The bridge depends on the separately distributed `@snowluma/sdk` and `@snowluma/mcp` npm packages. Their packages declare `SEE LICENSE IN LICENSE`, but the installed packages inspected here did not contain that file; `npm ci` also patches their local installed copies. They are not included in this repository. Review the third-party notes in LICENSE and the applicable upstream terms before using or distributing those dependencies.
 
 ## Before installation
