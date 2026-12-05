@@ -133,7 +133,7 @@ test('synthetic payload size comparison (characters, not measured token usage)',
   console.log(`Synthetic 40-message payload: ${before} -> ${after} characters (${(after / before * 100).toFixed(1)}% remaining); minified-only=${minifiedOnly}. This is not a billing/token benchmark.`);
 });
 
-test('MCP validates/forwards read watermarks and wait purposes against an isolated local API', async () => {
+test('MCP forwards read watermarks, wait purposes and voice performance to an isolated API', async () => {
   const requests = [];
   const api = http.createServer(async (req, res) => {
     let raw = '';
@@ -174,6 +174,12 @@ test('MCP validates/forwards read watermarks and wait purposes against an isolat
     assert.deepEqual(waitSchema.properties.purpose.enum, ['messages', 'reply']);
     assert.equal(waitSchema.required.includes('purpose'), false);
     const common = { key: 'group:123', token: 'fixture-token' };
+    const sung = await client.callTool({ name: 'qq_send_voice', arguments: { ...common, text: '星光落在肩上', performance: 'sing' } });
+    assert.ok(!sung.isError);
+    assert.equal(requests.at(-1).url, '/api/socialV2/send-voice');
+    assert.equal(requests.at(-1).body.performance, 'sing');
+    assert.equal(requests.at(-1).body.text, '星光落在肩上');
+    assert.equal(requests.at(-1).token, common.token);
     const read = await client.callTool({ name: 'qq_get_unread_messages', arguments: common });
     const readText = read.content.find((part) => part.type === 'text').text;
     const data = JSON.parse(readText);

@@ -33,6 +33,21 @@ test('关掉 @ 触发时，@ 不会凭空变成定向（尊重会话 trigger 开
   assert.equal(pickWakeTrigger({ triggers, atSelf: true }), 'anyMessage');
 });
 
+test('只有单独说给助手的语音指令走定向唤醒，并尊重触发开关', () => {
+  const options = { triggers: { question: true, probability: 0 }, allowVoiceRequest: true };
+  for (const plainContent of ['唱歌', ' 说句话 ', '请唱一首歌吧！', '请你说一句话。']) {
+    assert.equal(pickWakeTrigger({ ...options, plainContent }), 'voiceRequest');
+  }
+  for (const plainContent of ['今天去唱歌', '别唱歌', '他说句话就走了', null]) {
+    assert.equal(pickWakeTrigger({ ...options, plainContent }), null);
+  }
+  assert.equal(pickWakeTrigger({ ...options, plainContent: '唱歌', allowVoiceRequest: false }), null);
+  assert.equal(pickWakeTrigger({ ...options, plainContent: '唱歌', triggers: { question: false } }), null);
+  assert.ok(isDirectedWakeReason('voiceRequest'));
+  assert.equal(wakePriority('voiceRequest'), wakePriority('question'));
+  assert.match(describeWakeReason('voiceRequest'), /由你决定/);
+});
+
 test('触发判定的兜底顺序：关键词 → 指定成员 → 概率 → 不唤醒', () => {
   assert.equal(pickWakeTrigger({ triggers: { keywords: ['小鲸鱼'] }, plainContent: '小鲸鱼' }), 'keyword:小鲸鱼');
   assert.equal(pickWakeTrigger({ triggers: { speakerIds: [7] }, speakerId: '7', speakerLabel: '某人' }), 'speaker:某人');

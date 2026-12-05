@@ -18,6 +18,7 @@ import * as sticker from '../src/sticker-lib.js';
 import * as modelPrices from '../src/model-prices.js';
 import * as tokenLedger from '../src/token-ledger.js';
 import * as voiceLib from '../src/send-voice-lib.js';
+import { REALTIME_VOICE_MODEL, voiceModelFor } from '../src/realtime-voice.js';
 import * as stateAcl from '../src/state-acl.mjs';
 import * as groupStats from '../src/group-stats.js';
 import * as groupAdmin from '../src/group-admin.js';
@@ -114,7 +115,7 @@ export async function bridgeHarness({ config = {}, savedState, globals = {} } = 
     ensureSession, ensureSlangLearnerSession, resolvePresetName, deliverPrompt, drainPromptQueue,
     sendToQQ, sendStickerV2, handleIncoming, startConsoleServer, cfg, state, api, promptQueues,
     getSocialV2State, appendSocialV2Message, recordSentMessagesV2,
-    buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, socialV2, pumpMux, stopIntents,
+    evaluateWakeTriggerV2, buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, socialV2, pumpMux, stopIntents,
     flushQueue, retireSession, slangWindows, runSlangExtraction, runSlangResearch, slangUsage,
     voiceCfg, voiceLibrary, resolveVoicePathForV2, resolveVoicePathForOperator,
     voiceBudgetCheck, sendVoiceV2, sendVoiceForV2, assertOutboundAuditOk,
@@ -127,6 +128,7 @@ export async function bridgeHarness({ config = {}, savedState, globals = {} } = 
   const timers = new Set();
   const context = vm.createContext({
     fs, path, http, crypto, fileURLToPath, URL, Buffer, AbortSignal, console: { log() {}, error() {} },
+    os: { tmpdir: () => temp, homedir: () => temp },
     fetch: fakeFetch,
     // 锁文件探测用（bridge.js 顶层的 consolePortInUse）；
     // 固定桩掉：测试不应该真去 netstat 宿主机。
@@ -143,6 +145,7 @@ export async function bridgeHarness({ config = {}, savedState, globals = {} } = 
     ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...groupStats, ...groupAdmin, ...autoMod, ...muteStats, ...wakeReasons, ...wakeTurn, ...slangUsage,
     // 群聊服务时限（allow.groupUntil）：bridge.js 的 allowed() 会调用它，VM 里必须注入。
     ...serviceWindow,
+    REALTIME_VOICE_MODEL, voiceModelFor,
     // ACL 收紧会 spawn icacls 去改**真实**文件系统；测试不该做这件事（同理见下面的
     // cleanupTemp / processAudioVolume 桩）。桩成成功，让 hardenStateDirAcl 走正常分支。
     hardenDir: () => ({ ok: true, detail: 'stub' }),
