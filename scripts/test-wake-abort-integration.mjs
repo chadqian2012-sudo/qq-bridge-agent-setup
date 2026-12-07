@@ -61,6 +61,52 @@ test('a newer unread message does not revive an acknowledged queued question', a
   } finally { await h.close(); }
 });
 
+test('busy recovery releases an outstanding prompt and dispatches the queued mention in a fresh session', async () => {
+  const h = await bridgeHarness();
+  try {
+    const key = 'group:456';
+    h.setMode('reserved2');
+    const oldSession = await h.ensureSession(key);
+    const state = h.getSocialV2State(key);
+    const oldToken = state.agentToken;
+    const prompt = h.api.sessions.prompt;
+    let rejectOld;
+    let notifyOld;
+    const oldStarted = new Promise(resolve => { notifyOld = resolve; });
+    h.api.sessions.prompt = (params) => {
+      if (params.sessionId !== oldSession) return prompt(params);
+      notifyOld();
+      return new Promise((_, reject) => { rejectOld = reject; });
+    };
+    const oldDelivery = h.deliverPrompt(key, 'outstanding fixture prompt');
+    await oldStarted;
+    assert.equal(h.promptQueues.get(key).running, true);
+    h.appendSocialV2Message(key, 'member', 'new mention', 'new mention', false, false, 'm2', [], '789', []);
+    state.pendingWakeReasons = [{ reason: 'atMention', seq: state.lastUnreadSeq }];
+    h.busySinceV2.set(key, Date.now() - 6 * 60_000);
+
+    const [report] = h.stuckBusySweepV2({ dryRun: true, onlyKey: key });
+    assert.equal(report.mode, 'busy-forced');
+    assert.equal(h.state.sessions[key], oldSession);
+    assert.equal(state.pendingWakeReasons.length, 1);
+
+    const [recovery] = h.stuckBusySweepV2({ onlyKey: key });
+    assert.equal(recovery.wokeWith, 'atMention');
+    assert.equal(h.promptQueues.has(key), false);
+    assert.notEqual(state.agentToken, oldToken);
+    assert.equal(state.unread.length, 1);
+    assert.deepEqual(h.calls.cancelled, [oldSession]);
+
+    await new Promise(resolve => setTimeout(resolve, 400));
+    assert.notEqual(h.state.sessions[key], oldSession);
+    assert.equal(h.calls.prompts.length, 1);
+    assert.match(h.calls.prompts[0].content[0].text, /new mention/);
+    rejectOld(new Error('old HTTP request failed late'));
+    assert.equal((await oldDelivery).skipped, true);
+    assert.equal(h.calls.sent.length, 0);
+  } finally { await h.close(); }
+});
+
 test('an explicitly attributed user stop reaches only the fixture QQ transport', async () => {
   const h = await bridgeHarness();
   try {
