@@ -31,5 +31,5 @@ export function sleepTimerSegment(delay) {
 
 export function appendWakeSnapshot(prompt, snapshot) {
   if (!snapshot) return prompt;
-  return `${prompt}\n\n【本次消息快照】\n${JSON.stringify(snapshot)}\n先处理快照；partial=true 时用 qq_get_unread_messages(afterSeq=readThroughSeq) 续读。收尾时只用 throughSeq 确认已处理的 readThroughSeq；它是本地 seq，不是 QQ messageId。`;
+  return `${prompt}\n\n【本次消息快照】\n${JSON.stringify(snapshot)}\n先读快照。若有 triggerSeq，以该序号对应的消息为本轮起点；引用内容和 recent 只用于理解背景。已经回答过的问题不再重答，优先看对方后续说了什么。partial=true 时用 qq_get_unread_messages(afterSeq=readThroughSeq) 续读。收尾时只用 throughSeq 确认已处理的 readThroughSeq；它是本地 seq，不是 QQ messageId。`;
 }
