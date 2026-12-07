@@ -32,6 +32,35 @@ test('an aborted DSH turn does not send a QQ stop notice or count as an inactive
   } finally { await h.close(); }
 });
 
+test('a newer unread message does not revive an acknowledged queued question', async () => {
+  const h = await bridgeHarness();
+  try {
+    const key = 'group:456';
+    h.setMode('reserved2');
+    const sessionId = await h.ensureSession(key);
+    const state = h.getSocialV2State(key);
+    h.appendSocialV2Message(key, 'member', 'acknowledged question', 'acknowledged question', false, false, 'm1', [], '789', []);
+    const acknowledged = state.unread.shift();
+    state.lastReadThroughSeq = acknowledged.seq;
+    h.appendSocialV2Message(key, 'member', 'unrelated later message', 'unrelated later message', false, false, 'm2', [], '789', []);
+    state.pendingWakeReasons = [{ reason: 'question', seq: acknowledged.seq }];
+    let processed;
+    const done = new Promise((resolve) => { processed = resolve; });
+    h.api.events.mux = async function* () {
+      yield { payload: { type: 'session/event', sessionId, event: { type: 'turn/start', data: { turn: 1 } } } };
+      yield { payload: { type: 'session/event', sessionId, event: { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } } };
+      processed();
+      await new Promise(() => {});
+    };
+    void h.pumpMux();
+    await done;
+    assert.equal(state.pendingWakeTimer ?? null, null);
+    assert.equal(state.pendingWakeReasons.length, 0);
+    assert.equal(state.unread.length, 1);
+    assert.equal(h.calls.prompts.length, 0);
+  } finally { await h.close(); }
+});
+
 test('an explicitly attributed user stop reaches only the fixture QQ transport', async () => {
   const h = await bridgeHarness();
   try {

@@ -328,6 +328,17 @@ await test('an in-flight wait rechecks paused, feature, tool and allowlist permi
   }
 }, { observe: true });
 
+await test('a message-triggered snapshot reserves room for the trigger without acknowledging unseen messages', async ({ h, request, append }) => {
+  h.cfg.socialV2.context.wakeMessageLimit = 2;
+  h.cfg.socialV2.context.wakeRecentLimit = 0;
+  append('older first'); append('older second'); append('current question');
+  const snapshot = h.buildWakeSnapshotV2(KEY, 3);
+  assert.deepEqual(seqs(snapshot.messages), [1, 3]);
+  assert.equal(snapshot.triggerSeq, 3);
+  assert.equal(snapshot.readThroughSeq, 1);
+  assert.equal((await request('mark-read', { body: { throughSeq: 3 } })).status, 400);
+});
+
 await test('oversized first stored unread remains intact and cannot be skipped by the snapshot', async ({ h, st, request, append }) => {
   h.cfg.socialV2.context.wakeMaxChars = 500;
   // Existing bridge storage keeps head/tail excerpts. Distinct long excerpts
