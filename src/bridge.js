@@ -8849,13 +8849,13 @@ async function main() {
         retireSession(key);
       } else {
         const applied = await ensureChatModel(existing);
+        if (epoch !== sessionEpoch || !isCurrentSession(key, existing)) throw new Error('会话创建期间已重置或权限已变化');
         // DSH 侧会话已不存在（DSH 重启、异常退出、归档竞态）：本地映射已经失效，
         // 必须退役并重建，否则每条消息都会对着一个不存在的会话重试 selectModel。
         if (applied === 'not-found') {
           log(`会话 ${key} 在 DSH 侧已不存在，退役本地映射并在本次调用中重建`);
           retireSession(key);
         } else {
-          if (epoch !== sessionEpoch || !isCurrentSession(key, existing)) throw new Error('会话创建期间已重置或权限已变化');
           return existing;
         }
       }
@@ -8907,7 +8907,7 @@ async function main() {
       // 新版 DSH 事件流需要显式 follow 该会话，否则收不到 turn 事件。
       api.events.follow(sessionId);
       // reset/清空工作区期间创建完成：丢弃，防止旧会话复活
-      if (epoch !== sessionEpoch || policy !== sessionPolicy(key) || !isSessionAllowedInCurrentMode(key)) {
+      if (sessionPromises.get(key) !== promise || epoch !== sessionEpoch || policy !== sessionPolicy(key) || !isSessionAllowedInCurrentMode(key)) {
         log(`会话创建期间发生 reset，丢弃 ${key} 的新会话（${sessionId}）`);
         try { await api.workspace.archiveSession({ sessionId }); } catch {}
         throw new Error('会话创建期间已重置，丢弃新会话');
@@ -9821,7 +9821,7 @@ async function main() {
   }
 
   // 实际的 DSH prompt 投递（不再直接对外暴露，统一走 promptQueues 串行队列）。
-  async function deliverPromptNow(key, promptText, opts = {}) {
+  async function deliverPromptNow(key, promptText, opts, ownsDelivery) {
     if (!isSessionAllowedInCurrentMode(key)) throw new Error(`当前模式不允许会话 ${key}`);
     // Recheck queued wakes at dispatch time: no model call while paused/disabled
     // and no reserved2 prompt leaking into an ordinary chat after a mode switch.
@@ -9846,12 +9846,14 @@ async function main() {
     try {
       sessionId = await ensureSession(key);
     } catch (error) {
+      if (!ownsDelivery()) return { ok: true, skipped: true };
       if (String(error?.message ?? error).includes('会话创建期间已重置')) {
         enqueueForRetry(key, promptText, opts);
         return { ok: true, retried: true };
       }
       throw error;
     }
+    if (!ownsDelivery()) return { ok: true, skipped: true };
     let wakeState;
     let wakeToken;
     let wakeSnapshot;
@@ -9871,6 +9873,7 @@ async function main() {
       const imageParts = await resolveMediaList(opts.media);
       content = [{ type: 'text', text: withSlangContext(promptText, key) }, ...imageParts];
     }
+    if (!ownsDelivery()) return { ok: true, skipped: true };
     // 媒体解析成功后再标记退场，避免解析异常时残留退场标记。
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
     if (opts.farewell) social.exitingSessions.add(sessionId);
@@ -9881,6 +9884,7 @@ async function main() {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       throw error;
     }
+    if (!ownsDelivery()) return { ok: true, skipped: true };
     if (!accepted.result.ok) {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       const errText = `${accepted.result.error.code}: ${accepted.result.error.message}`;
@@ -9927,14 +9931,16 @@ async function main() {
       return;
     }
     entry.running = true;
+    const ownsDelivery = () => promptQueues.get(key) === entry;
     try {
-      const result = await deliverPromptNow(key, item.promptText, item.opts);
+      const result = await deliverPromptNow(key, item.promptText, item.opts, ownsDelivery);
       item.resolve(result);
     } catch (error) {
-      item.reject(error);
+      if (ownsDelivery()) item.reject(error);
+      else item.resolve({ ok: true, skipped: true });
     } finally {
       entry.running = false;
-      if (promptQueues.get(key) === entry) {
+      if (ownsDelivery()) {
         if (entry.queue.length) processPromptQueue(key);
         else promptQueues.delete(key);
       }
@@ -12614,79 +12620,58 @@ async function main() {
    * group:900000015 就出现过 11:49 起到 12:04 一直忙、期间 poke 与多条概率唤醒全被排在队列里。
    */
   function forceClearBusyV2(key, st, sid, busyForMs, pendingCount, { dryRun = false } = {}) {
-    const mins = (busyForMs / 60000).toFixed(1);
+    const queued = takeNextPendingWakeV2(dryRun ? { ...st } : st);
     if (dryRun) {
-      // 只做判定与"将会做什么"的报告，不动任何运行时状态（用于自检）。
-      const queued = Array.isArray(st.pendingWakeReasons) && st.pendingWakeReasons.length
-        ? takeHighestPriorityWake(st.pendingWakeReasons.map((r) => r && r.reason).filter(Boolean))
-        : null;
-      return { dryRun: true, busyMinutes: mins, pendingCount, wouldCancelTurn: !!sid, wouldWakeWith: queued || 'replyCheck' };
+      return { dryRun: true, busyMinutes: busyForMs / 60000, pendingCount, wouldCancelTurn: !!sid, wouldWakeWith: queued?.reason ?? null };
     }
-    if (sid) {
-      collectors.delete(sid);
-      v2TurnStartAt.delete(sid);
-      v2TurnIds.delete(sid);
-      stopIntents.clearSession(sid);
-      // 取消失败不算致命：标记已经清掉、唤醒照发，只是那条旧回合可能还在跑。
-      // 自检（人造繁忙）时必然报 invalid session/control baseline，因为本来就没有真实回合可取消。
-      api.stopSessionWork(sid).catch((error) => log(`[busy] ${key} 取消旧回合未成功（不影响解除堵塞，会继续处理消息）：${error?.message ?? error}`));
-    }
+
+    // The old session and its delivery both lose ownership before dispatch resumes.
+    // Keep bridge-side messages and memory, while rejecting replies from the old session.
+    drainPromptQueue(key, '会话卡死，已取消原投递');
+    sessionPromises.delete(key);
+    retireSession(key);
     pendingWakeKeys.delete(key);
     disarmPendingWakeLease(key);
-    // 关键：把长等待租约也清掉，否则新的回合/等待会被自己的残留租约挡回去（429）。
-    activeWaits.delete(key);
-    cancelReplyCheckV2(key);
-    log(`⚠️ [reserved2] ${key} 连续繁忙 ${mins} 分钟、${pendingCount} 条消息在排队：已强制解除堵塞并改为处理当下消息`);
-    appendActivity(`${key} [busy] 连续繁忙 ${mins} 分钟，已强制解除堵塞并处理当下消息`);
-    // 取优先级最高的一条排队原因立刻唤醒；其余清掉（新唤醒会重新看到全部未读，不需要逐条补）。
-    const queued = takeNextPendingWakeV2(st);
-    if (Array.isArray(st.pendingWakeReasons)) st.pendingWakeReasons.length = 0;
-    const reason = queued && typeof queued === 'object' && queued.reason ? queued.reason : 'replyCheck';
-    scheduleWakeV2(key, reason, queued?.seq);
-    return { dryRun: false, busyMinutes: mins, pendingCount, wokeWith: reason };
+    clearSocialV2Timers(key);
+    if (isBreakerOpenV2(st)) armBreakerTimerV2(key, st);
+    if (st.pendingWakeReasons) st.pendingWakeReasons.length = 0;
+    const minutes = (busyForMs / 60000).toFixed(1);
+    log(`[reserved2] ${key} 会话繁忙 ${minutes} 分钟，已更换会话并恢复投递`);
+    appendActivity(`${key} [busy] 旧会话已停用，排队消息仍保留`);
+    if (queued) scheduleWakeV2(key, queued.reason, queued.seq);
+    return { dryRun: false, busyMinutes: Number(minutes), pendingCount, wokeWith: queued?.reason ?? null };
   }
 
   function stuckBusySweepV2({ dryRun = false, onlyKey = null } = {}) {
-    const limit = Math.max(60_000, Number(cfg.socialV2?.wake?.stuckBusyMs) || 5 * 60 * 1000);
-    const forceLimit = Math.max(60_000, Number(cfg.socialV2?.wake?.busyForceClearMs) || 5 * 60 * 1000);
+    const limit = Math.max(60_000, Number(cfg.socialV2?.wake?.stuckBusyMs) || 5 * 60_000);
+    const forceLimit = Math.max(60_000, Number(cfg.socialV2?.wake?.busyForceClearMs) || 5 * 60_000);
     const now = Date.now();
     const results = [];
     for (const [key, st] of socialV2.conversations) {
-      if (onlyKey && key !== onlyKey) continue;
-      const sid = state.sessions[key];
-      const hasTurnMarker = sid ? (collectors.has(sid) || v2TurnStartAt.has(sid)) : false;
-      const busy = hasTurnMarker || pendingWakeKeys.has(key);
-      if (!busy) { busySinceV2.delete(key); continue; }
-      if (!busySinceV2.has(key)) busySinceV2.set(key, now);
-      const busyFor = now - (Number(busySinceV2.get(key)) || now);
-      const queuedCount = Array.isArray(st.pendingWakeReasons) ? st.pendingWakeReasons.length : 0;
-      // ① 连续繁忙超过上限且有消息在排队 → 强制清除堵塞、立刻处理当下消息（本功能的入口）
-      if (busyFor >= forceLimit && queuedCount > 0) {
-        const out = forceClearBusyV2(key, st, sid, busyFor, queuedCount, { dryRun });
-        if (out) results.push({ key, mode: 'busy-forced', ...out });
+      if (onlyKey && onlyKey !== key) continue;
+      if (!isConversationBusyV2(key, st)) {
         if (!dryRun) busySinceV2.delete(key);
         continue;
       }
-      // ② 原有分支：繁忙标记挂太久且**完全无活动**（回合死了没清标记）才清理
-      const waitAt = Number(activeWaits.get(key)) || 0;
-      if (waitAt && now - waitAt < ACTIVE_WAIT_LEASE_MS) continue; // 正在长等待：安静是正常的
-      const lastEvent = sid ? (Number(lastSessionEventAt.get(sid)) || 0) : 0;
-      const turnStart = sid ? (Number(v2TurnStartAt.get(sid)) || 0) : 0;
-      const lastActive = Math.max(lastEvent, turnStart, waitAt, Number(st.lastActionAt) || 0);
-      if (!lastActive || now - lastActive < limit) continue;
-      if (sid) { collectors.delete(sid); v2TurnStartAt.delete(sid); }
-      pendingWakeKeys.delete(key);
-      disarmPendingWakeLease(key);
-      busySinceV2.delete(key);
-      const mins = Math.max(1, Math.round((now - lastActive) / 60000));
-      log(`⚠️ [reserved2] 会话卡死自愈 ${key}：繁忙标记已保持约 ${mins} 分钟且无任何活动，已清除标记并恢复调度`);
-      const queued = Array.isArray(st.pendingWakeReasons) && st.pendingWakeReasons.length
-        ? takeNextPendingWakeV2(st) : null;
-      if (queued) {
-        log(`⚠️ [reserved2] ${key} 补发卡死期间积压的唤醒：${queued.reason}@seq${queued.seq}`);
-        if (!dryRun) scheduleWakeV2(key, queued.reason, queued.seq);
-        results.push({ key, dryRun, mode: 'stuck-no-activity', busyMinutes: (busyFor / 60000).toFixed(1), wokeWith: queued.reason });
+      const busySince = busySinceV2.get(key) ?? now;
+      if (!dryRun) busySinceV2.set(key, busySince);
+      const busyFor = now - busySince;
+      const pendingCount = st.pendingWakeReasons?.length ?? 0;
+      const forced = busyFor >= forceLimit && pendingCount > 0;
+      const sid = state.sessions[key];
+      if (!forced) {
+        const waitAt = Number(activeWaits.get(key)) || 0;
+        if (waitAt && now - waitAt < ACTIVE_WAIT_LEASE_MS) continue;
+        const lastActive = Math.max(
+          sid ? Number(lastSessionEventAt.get(sid)) || 0 : 0,
+          sid ? Number(v2TurnStartAt.get(sid)) || 0 : 0,
+          waitAt, Number(st.lastActionAt) || 0
+        );
+        if (!lastActive || now - lastActive < limit) continue;
       }
+      const result = forceClearBusyV2(key, st, sid, busyFor, pendingCount, { dryRun });
+      if (!dryRun) busySinceV2.delete(key);
+      results.push({ key, mode: forced ? 'busy-forced' : 'stuck-no-activity', ...result });
     }
     return results;
   }
